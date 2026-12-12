@@ -12,10 +12,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check contract files
-        run: |
-          ls -la contracts
-          test -f contracts/Cargo.toml
+      - name: Generate Cargo.lock
+        run: cargo generate-lockfile --manifest-path contracts/Cargo.toml
 
       - name: Build and optimize hunter_pass.wasm
         run: |
