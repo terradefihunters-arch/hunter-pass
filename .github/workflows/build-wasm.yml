@@ -13,12 +13,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Generate compatible lockfile
+      -      - name: Generate compatible lockfile
         working-directory: contracts
         run: |
           cargo generate-lockfile
+
           cargo update -p base64ct --precise 1.7.3
+
+          cargo update -p zeroize --precise 1.8.2
+
           cargo tree -i base64ct
+          cargo tree -i zeroize
 
       - name: Build and optimize hunter_pass.wasm
         run: |
