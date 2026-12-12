@@ -1,26 +1,27 @@
-{"name": "Build CosmWasm Contract",
-"on": ["push", "workflow_dispatch"],
-"jobs": {
-"build-wasm": {
-"runs-on": "ubuntu-latest",
-"steps": [
-{
-"name": "Checkout repository",
-"uses": "actions/checkout@v4"
-},
-{
-"name": "Build and optimize hunter_pass.wasm",
-"run": "cargo generate-lockfile --manifest-path contracts/Cargo.toml && docker run --rm -v "$GITHUB_WORKSPACE/contracts":/code cosmwasm/optimizer:0.16.0"
-},
-{
-"name": "Upload hunter_pass.wasm Artifact",
-"uses": "actions/upload-artifact@v4",
-"with": {
-"name": "hunter-pass-wasm",
-"path": "contracts/artifacts/hunter_pass.wasm"
-}
-}
-]
-}
-}
-}
+name: Build CosmWasm Contract
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and optimize hunter_pass.wasm
+        run: |
+          cargo generate-lockfile --manifest-path contracts/Cargo.toml
+
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/contracts:/code" \
+            cosmwasm/optimizer:0.16.0
+
+      - name: Upload hunter_pass.wasm Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunter-pass-wasm
+          path: contracts/artifacts/hunter_pass.wasm
