@@ -220,7 +220,7 @@ pub const DRAWS: Map<u64, DrawRecord> = Map::new("draws");
 pub const PENDING_DRAW: Item<PendingDraw> = Item::new("pending_draw");
 pub const PASS_TERMS: Map<u64, PassTerms> = Map::new("pass_terms");
 
-type HunterPassNft = Cw721ContractBase<Cw721Extension, Empty, Empty, Empty>;
+type HunterPassNft = Cw721ContractBase<'static, Cw721Extension, Empty, Empty, Empty>;
 fn nft_contract() -> HunterPassNft {
     Cw721ContractBase::default()
 }
