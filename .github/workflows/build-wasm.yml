@@ -1,38 +1,66 @@
-
 name: Build CosmWasm Contract
 
 on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-wasm:
+    name: Build and optimize Hunter Pass
     runs-on: ubuntu-latest
 
     steps:
+      # 1. GitHub reposunu indir
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      -      - name: Generate compatible lockfile
+      # 2. Rust bağımlılıklarını hazırla
+      - name: Prepare Rust dependencies
         working-directory: contracts
+        shell: bash
         run: |
+          set -euo pipefail
+
           cargo generate-lockfile
 
           cargo update -p base64ct --precise 1.7.3
 
           cargo update -p zeroize --precise 1.8.2
 
+          echo "Checking dependency versions..."
+
           cargo tree -i base64ct
           cargo tree -i zeroize
 
+      # 3. CosmWasm sözleşmesini derle ve optimize et
       - name: Build and optimize hunter_pass.wasm
+        shell: bash
         run: |
+          set -euo pipefail
+
           docker run --rm \
-            -v "${GITHUB_WORKSPACE}/contracts:/code" \
+            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
             cosmwasm/optimizer:0.16.0
 
-      - name: Upload hunter_pass.wasm Artifact
-        uses: actions/upload-artifact@v4
+      # 4. WASM dosyasının oluştuğunu kontrol et
+      - name: Verify WASM artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ls -lh contracts/artifacts
+
+          test -s contracts/artifacts/hunter_pass.wasm
+
+          echo "Hunter Pass WASM successfully generated!"
+
+      # 5. WASM dosyasını GitHub'a yükle
+      - name: Upload hunter_pass.wasm
+        uses: actions/upload-artifact@v7
         with:
           name: hunter-pass-wasm
           path: contracts/artifacts/hunter_pass.wasm
+          if-no-files-found: error
