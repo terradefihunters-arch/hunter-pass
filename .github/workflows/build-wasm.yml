@@ -3,33 +3,17 @@ name: Build CosmWasm Contract
 on:
 push:
 branches: [ main ]
-paths:
-- 'contracts/'
-- '.github/workflows/build-wasm.yml'
 workflow_dispatch:
 
 jobs:
 build-wasm:
 runs-on: ubuntu-latest
 steps:
-- name: Checkout repository
-uses: actions/checkout@v4
-
-  - name: Install Rust for unit tests & Cargo.lock
-    uses: dtolnay/rust-toolchain@stable
-
-  - name: Run unit tests & generate Cargo.lock
-    run: cargo test --manifest-path contracts/Cargo.toml
-
-  - name: Optimize hunter_pass.wasm with CosmWasm Optimizer
-    run: |
-      docker run --rm -v "${{ github.workspace }}/contracts":/code \
-        --mount type=volume,source=hunter_pass_cache,target=/target \
-        --mount type=volume,source=registry_cache,target=/usr/local/cargo/registry \
-        cosmwasm/optimizer:0.16.0
-
-  - name: Upload hunter_pass.wasm Artifact
-    uses: actions/upload-artifact@v4
-    with:
-      name: hunter-pass-wasm
-      path: contracts/artifacts/hunter_pass.wasm
+- uses: actions/checkout@v4
+- uses: dtolnay/rust-toolchain@stable
+- run: cargo test --manifest-path contracts/Cargo.toml && rm -f contracts/Cargo.lock
+- run: docker run --rm -v "${{ github.workspace }}/contracts":/code --mount type=volume,source=hunter_pass_cache,target=/target --mount type=volume,source=registry_cache,target=/usr/local/cargo/registry cosmwasm/optimizer:0.16.0
+- uses: actions/upload-artifact@v4
+with:
+name: hunter-pass-wasm
+path: contracts/artifacts/hunter_pass.wasm
