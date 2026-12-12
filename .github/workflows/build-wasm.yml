@@ -1,5 +1,4 @@
-{
-"name": "Build CosmWasm Contract",
+{"name": "Build CosmWasm Contract",
 "on": ["push", "workflow_dispatch"],
 "jobs": {
 "build-wasm": {
