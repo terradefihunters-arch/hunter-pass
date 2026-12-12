@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="en" class="dark scroll-smooth">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hunter Pass — Terra (phoenix-1) Staking Prize Pool</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    // Configure Tailwind dark mode and custom fonts/colors for Hunter Pass
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'sans-serif'],
+            display: ['Cinzel', 'serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            obsidian: '#07080B',
+            cardDark: '#0F1117',
+            cardElevated: '#151821',
+            goldPrimary: '#F59E0B',
+            goldBright: '#FBBF24',
+          },
+          boxShadow: {
+            goldGlow: '0 0 42px -12px rgba(245, 158, 11, 0.32)',
+            luxury: '0 18px 44px -18px rgba(0, 0, 0, 0.9)',
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    body {
+      background-color: #07080B;
+      color: #F4F4F5;
+      background-image:
+        radial-gradient(circle at 14% -4%, rgba(245, 158, 11, 0.08) 0%, transparent 44%),
+        radial-gradient(circle at 86% 6%, rgba(234, 88, 12, 0.05) 0%, transparent 40%);
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .gold-border {
+      border: 1px solid rgba(245, 158, 11, 0.18);
+    }
+    .gold-border-strong {
+      border: 1px solid rgba(245, 158, 11, 0.38);
+    }
+    .gold-text {
+      background: linear-gradient(135deg, #FDE68A 0%, #FBBF24 48%, #F59E0B 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .gold-cta {
+      background: linear-gradient(135deg, #FBBF24 0%, #F59E0B 60%, #D97706 100%);
+      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .gold-cta:hover:not(:disabled) {
+      filter: brightness(1.07);
+      transform: translateY(-1px);
+      box-shadow: 0 12px 28px -6px rgba(245, 158, 11, 0.45);
+    }
+    .gold-cta:active:not(:disabled) {
+      transform: translateY(0);
+    }
+    .gold-cta:disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+      filter: grayscale(0.4);
+    }
+    ::-webkit-scrollbar {
+      width: 7px;
+      height: 7px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #07080B;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #222533;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #F59E0B;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased selection:bg-amber-500/30 selection:text-amber-200">
+
+  <!-- Toast Notifications Container -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+  <!-- ENTRY RISK CONSENT & WALLET CONNECTION MODAL -->
+  <div id="entry-gate-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md transition-opacity duration-200">
+    <div class="w-full max-w-lg bg-[#0D0F15] gold-border-strong rounded-3xl p-6 sm:p-7 shadow-goldGlow relative overflow-hidden">
+      <div class="absolute -top-24 -right-24 w-56 h-56 rounded-full bg-amber-500/10 blur-3xl pointer-events-none"></div>
+
+      <!-- Modal Header & Hunter Pass Emblem -->
+      <div class="flex items-center gap-3.5 mb-5">
+        <div id="modal-art-slot" class="w-12 h-12 rounded-xl border border-amber-400/60 shadow-goldGlow shrink-0 overflow-hidden bg-zinc-950"></div>
+        <div>
+          <span class="inline-block font-mono text-[11px] uppercase tracking-widest text-amber-400/90 mb-0.5">Terra • phoenix-1</span>
+          <h2 class="font-display font-bold text-xl sm:text-2xl text-white tracking-wide">Hunter Pass — Entry Risks</h2>
+        </div>
+      </div>
+
+      <!-- 4-Point Entry Risk List -->
+      <div class="bg-[#08090D] border border-zinc-800/90 rounded-2xl p-4 sm:p-5 mb-5">
+        <ul class="space-y-3 text-xs sm:text-[13px] text-zinc-300 leading-relaxed">
+          <li class="flex items-start gap-3">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber-400 mt-2 shrink-0"></span>
+            <span>Smart contract technical risks apply.</span>
+          </li>
+          <li class="flex items-start gap-3">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber-400 mt-2 shrink-0"></span>
+            <span>You may exit at any time; 900 LUNA is returned upon exit while 100 LUNA remains permanently in the pool.</span>
+          </li>
+          <li class="flex items-start gap-3">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber-400 mt-2 shrink-0"></span>
+            <span>During the 28-day exit period (7 days extra staking + 21 days unbonding), LUNA market price may fluctuate.</span>
+          </li>
+          <li class="flex items-start gap-3">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber-400 mt-2 shrink-0"></span>
+            <span>Terra validator slashing risks apply.</span>
+          </li>
+        </ul>
+      </div>
+
+      <!-- Required Consent Checkbox -->
+      <label for="risk-consent-checkbox" class="flex items-start gap-3 p-3.5 rounded-xl bg-amber-500/[0.06] border border-amber-500/25 cursor-pointer select-none mb-5 hover:border-amber-500/45 transition">
+        <input id="risk-consent-checkbox" type="checkbox" onchange="handleRiskCheckboxChange()"
+               class="mt-0.5 w-4 h-4 rounded border-amber-500/50 bg-[#08090D] text-amber-500 focus:ring-amber-500/40 focus:ring-offset-0 cursor-pointer shrink-0" />
+        <span class="text-xs sm:text-[13px] font-medium text-amber-100 leading-snug">
+          I have read and agree to the entry risks and rules above.
+        </span>
+      </label>
+
+      <!-- Primary Action Button & Read-Only Browse Button -->
+      <div class="space-y-3">
+        <button id="modal-connect-btn" disabled onclick="approveAndConnectWallet()"
+                class="gold-cta w-full py-3.5 px-5 rounded-xl font-sans font-bold text-sm text-zinc-950 flex items-center justify-center gap-2 shadow-lg">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a2.25 2.25 0 00-2.25-2.25H15a3 3 0 11-6 0H5.25A2.25 2.25 0 003 12m18 0v6a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 18v-6m18 0V9M3 12V9m18 0a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 9m18 0V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v3" />
+          </svg>
+          <span>Approve &amp; Connect Keplr Wallet</span>
+        </button>
+
+        <button onclick="closeEntryGateReadOnly()"
+                class="w-full py-2 text-xs text-zinc-400 hover:text-amber-300 transition text-center font-medium">
+          <span>Explore dashboard without connecting wallet</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- HEADER -->
+  <header class="sticky top-0 z-40 border-b border-amber-500/15 bg-[#07080B]/85 backdrop-blur-xl">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <!-- Left: 40x40 Brand Emblem + HUNTER PASS + phoenix-1 -->
+      <a href="#" class="flex items-center gap-3 group shrink-0">
+        <div id="header-art-slot" class="w-10 h-10 rounded-lg border border-amber-400/60 shadow-goldGlow overflow-hidden bg-zinc-950 shrink-0 group-hover:scale-105 transition-transform duration-300"></div>
+        <div class="flex items-center gap-2.5">
+          <span class="font-display font-bold tracking-wider text-base sm:text-lg text-white">
+            HUNTER <span class="text-amber-400">PASS</span>
+          </span>
+          <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-amber-500/10 text-amber-300 border border-amber-500/20">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+            phoenix-1
+          </span>
+        </div>
+      </a>
+
+      <!-- Right: Telegram Announcements + Keplr Wallet Button -->
+      <div class="flex items-center gap-2 sm:gap-2.5">
+        <a href="https://t.me/" target="_blank" rel="noopener noreferrer"
+           class="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 border border-sky-500/25 transition">
+          <svg class="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
+            <path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/>
+          </svg>
+          <span>Telegram Announcements</span>
+        </a>
+
+        <button id="wallet-btn" onclick="handleHeaderWalletClick()"
+                class="gold-cta px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-bold text-zinc-950 flex items-center gap-2 shadow-md">
+          <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a2.25 2.25 0 00-2.25-2.25H15a3 3 0 11-6 0H5.25A2.25 2.25 0 003 12m18 0v6a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 18v-6m18 0V9M3 12V9m18 0a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 9m18 0V6a2.25 2.25 0 00-2.25-2.25H5.25A2.25 2.25 0 003 6v3" />
+          </svg>
+          <span id="wallet-btn-text" class="font-mono sm:font-sans">Connect Keplr</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- MAIN CONTENT -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-7 sm:py-9 space-y-8">
+
+    <!-- 1. Top 4 Live Metric Cards -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <!-- Card 1: Total Staked Pool -->
+      <div class="bg-cardDark gold-border hover:border-amber-500/35 rounded-2xl p-5 shadow-luxury transition">
+        <div class="flex items-center justify-between text-xs text-zinc-400 mb-2">
+          <span>Total Staked Pool</span>
+          <span class="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 font-mono text-[11px]">phoenix-1</span>
+        </div>
+        <div class="font-mono font-bold text-2xl sm:text-3xl text-white tabular-nums">
+          <span id="stat-total-staked">148,500</span> <span class="text-sm font-sans font-semibold text-amber-400">LUNA</span>
+        </div>
+        <p class="text-xs text-zinc-500 mt-1.5">1,000 LUNA staked per active NFT</p>
+      </div>
+
+      <!-- Card 2: Total Active NFTs -->
+      <div class="bg-cardDark gold-border hover:border-amber-500/35 rounded-2xl p-5 shadow-luxury transition">
+        <div class="flex items-center justify-between text-xs text-zinc-400 mb-2">
+          <span>Total Active NFTs</span>
+          <span class="px-2 py-0.5 rounded-md bg-zinc-800/90 text-zinc-300 font-mono text-[11px]">CW721</span>
+        </div>
+        <div class="font-mono font-bold text-2xl sm:text-3xl text-white tabular-nums">
+          <span id="stat-active-nfts">142</span> <span class="text-sm font-sans font-semibold text-zinc-400">Passes</span>
+        </div>
+        <p class="text-xs text-zinc-500 mt-1.5">1 Pass = 1 weekly draw entry</p>
+      </div>
+
+      <!-- Card 3: Weekly Prize -->
+      <div class="bg-gradient-to-br from-[#17140E] to-cardDark gold-border-strong rounded-2xl p-5 shadow-goldGlow transition">
+        <div class="flex items-center justify-between text-xs text-amber-300 mb-2">
+          <span>Weekly Prize</span>
+          <span class="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 font-mono text-[11px]">Live Pool</span>
+        </div>
+        <div class="font-mono font-bold text-2xl sm:text-3xl gold-text tabular-nums">
+          <span id="stat-weekly-prize">385.40</span> <span class="text-sm font-sans font-semibold text-amber-400">LUNA</span>
+        </div>
+        <p class="text-xs text-zinc-400 mt-1.5">Generated from weekly staking yield</p>
+      </div>
+
+      <!-- Card 4: Next Draw In -->
+      <div class="bg-cardDark gold-border hover:border-amber-500/35 rounded-2xl p-5 shadow-luxury flex flex-col justify-between gap-2.5 transition">
+        <div class="flex items-center justify-between text-xs text-zinc-400">
+          <span class="flex items-center gap-1.5">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping"></span>
+            <span>Next Draw In</span>
+          </span>
+          <span class="font-mono text-[11px] text-amber-400">#<span id="next-draw-num">19</span></span>
+        </div>
+        <div id="countdown-display" class="font-mono font-bold text-2xl sm:text-3xl text-white tabular-nums tracking-tight">
+          04d 14h 32m
+        </div>
+        <button onclick="simulateWeeklyDraw()"
+                class="w-full py-1.5 px-3 rounded-lg bg-amber-500/12 hover:bg-amber-500/22 text-amber-300 border border-amber-500/25 text-xs font-semibold transition flex items-center justify-center gap-1.5">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M5.25 5.653c0-.856.917-1.398 1.667-.986l11.54 6.348a1.125 1.125 0 010 1.971l-11.54 6.347a1.125 1.125 0 01-1.667-.985V5.653z" />
+          </svg>
+          <span>Simulate Draw</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- 2. Main Two-Column Section -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+
+      <!-- Left Column (7 Cols): Hunter Pass Mint Card -->
+      <div class="lg:col-span-7 bg-cardDark gold-border rounded-2xl p-5 sm:p-6 shadow-luxury">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-5">
+          <div>
+            <h1 class="font-display font-bold text-lg sm:text-xl text-white tracking-wide">Hunter Pass NFT</h1>
+            <p class="text-xs text-zinc-400 mt-0.5">Mint once, stay eligible in every weekly draw until you exit</p>
+          </div>
+          <span class="px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/25 font-mono text-xs text-amber-300">
+            <span>Next:</span> #<span id="next-token-id">143</span>
+          </span>
+        </div>
+
+        <div class="flex flex-col sm:flex-row gap-6 items-center">
+          <!-- 220x220 Main Hunter Pass NFT Showcase -->
+          <div class="relative group w-[220px] h-[220px] rounded-xl overflow-hidden border border-amber-400/60 shadow-goldGlow bg-zinc-950 shrink-0">
+            <div id="hero-art-slot" class="w-full h-full group-hover:scale-105 transition-transform duration-500"></div>
+            <div class="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/65 to-transparent p-2.5 flex items-center justify-between gap-1.5 pointer-events-none">
+              <span id="nft-showcase-id" class="px-2 py-0.5 rounded bg-black/80 border border-amber-400/50 font-mono font-bold text-[11px] text-amber-300">
+                PASS #143
+              </span>
+              <span class="px-2 py-0.5 rounded bg-amber-500/25 border border-amber-400/45 font-mono font-bold text-[11px] text-amber-200">
+                1,000 LUNA
+              </span>
+            </div>
+          </div>
+
+          <!-- Right: Clean Spec Rows & Primary Mint Button -->
+          <div class="flex-1 w-full flex flex-col justify-between space-y-4">
+            <div class="bg-[#090A0F] border border-zinc-800/90 rounded-xl p-4 space-y-3 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-zinc-400">Entry Deposit:</span>
+                <span class="font-mono font-bold text-white">1,000 LUNA</span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-zinc-400">Draw Eligibility:</span>
+                <span class="font-medium text-amber-300 text-right">1 Pass = 1 Weekly Entry</span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-zinc-400">Flexible Exit:</span>
+                <span class="font-mono font-semibold text-emerald-400">900 LUNA (28 Days)</span>
+              </div>
+              <div class="flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5">
+                <span class="text-zinc-400">Your Balance:</span>
+                <span id="wallet-balance-display" class="font-mono font-semibold text-zinc-400">Disconnected</span>
+              </div>
+            </div>
+
+            <button id="mint-btn" onclick="mintHunterPass()"
+                    class="gold-cta w-full py-3.5 px-5 rounded-xl font-sans font-bold text-sm text-zinc-950 flex items-center justify-center gap-2 shadow-lg">
+              <span>Mint Hunter Pass (1,000 LUNA)</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column (5 Cols): Active Odds & NFT Status + Your Hunter Passes + 28-Day Redemption Queue -->
+      <div class="lg:col-span-5 space-y-6">
+
+        <!-- Top Compact Box: Active Odds & NFT Status -->
+        <div class="bg-gradient-to-br from-[#17140E] via-cardDark to-cardDark gold-border-strong rounded-2xl p-5 shadow-goldGlow space-y-4">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+              <h2 class="font-display font-bold text-sm sm:text-base text-amber-300 tracking-wide">
+                Your Active Odds &amp; NFTs
+              </h2>
+            </div>
+            <span id="odds-badge" class="px-2.5 py-0.5 rounded-full text-[11px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/25 tabular-nums">
+              0 / 142
+            </span>
+          </div>
+
+          <div class="grid grid-cols-3 gap-2.5">
+            <div class="bg-[#090A0F] border border-zinc-800/90 rounded-xl p-3">
+              <div class="text-[11px] text-zinc-400">Total Active NFTs</div>
+              <div class="font-mono font-bold text-lg text-white mt-0.5 tabular-nums">
+                <span id="odds-total-nfts">142</span>
+              </div>
+            </div>
+
+            <div class="bg-[#090A0F] border border-zinc-800/90 rounded-xl p-3">
+              <div class="text-[11px] text-zinc-400">Your Active NFTs</div>
+              <div class="font-mono font-bold text-lg text-amber-300 mt-0.5 tabular-nums">
+                <span id="odds-user-nfts">0</span>
+              </div>
+            </div>
+
+            <div class="bg-[#090A0F] border border-amber-500/30 rounded-xl p-3">
+              <div class="text-[11px] text-amber-300/90">Active Win Chance</div>
+              <div id="odds-percentage-value" class="font-mono font-extrabold text-lg gold-text mt-0.5 tabular-nums">
+                0.00%
+              </div>
+            </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="w-full h-1.5 bg-zinc-900 rounded-full overflow-hidden">
+              <div id="odds-progress-bar" class="h-full bg-gradient-to-r from-amber-400 to-amber-500 rounded-full transition-all duration-500 shadow-[0_0_12px_rgba(245,158,11,0.65)]" style="width: 0%;"></div>
+            </div>
+            <div class="flex items-center justify-between text-[11px] text-zinc-400 tabular-nums">
+              <span id="odds-helper-text">Connect wallet to calculate your live win odds</span>
+              <span id="odds-ratio-text" class="font-mono text-zinc-300">1 Pass = 0.70%</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Card: Your Hunter Passes -->
+        <div class="bg-cardDark gold-border rounded-2xl p-5 shadow-luxury space-y-4">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="font-display font-bold text-base text-white tracking-wide">Your Hunter Passes</h2>
+              <p class="text-xs text-zinc-400">Included in all weekly draws until you exit</p>
+            </div>
+            <span id="owned-count-badge" class="px-2.5 py-1 rounded-full text-xs font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+              0 Pass
+            </span>
+          </div>
+
+          <div id="owned-passes-container" class="space-y-2.5">
+            <!-- Populated by JS -->
+          </div>
+        </div>
+
+        <!-- 28-Day Redemption Queue -->
+        <div id="redemption-card" class="hidden bg-cardDark gold-border rounded-2xl p-5 shadow-luxury space-y-3.5">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="font-display font-bold text-sm sm:text-base text-white tracking-wide">28-Day Redemption Queue (900 LUNA)</h2>
+              <p class="text-[11px] text-zinc-400">7 Days Extra Stake + 21 Days Unbonding</p>
+            </div>
+            <span class="font-mono text-xs text-emerald-400">900 LUNA</span>
+          </div>
+
+          <div id="redemption-list" class="space-y-2.5">
+            <!-- Populated by JS -->
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- 3. Bottom Section: Recent Winners Table -->
+    <section id="recent-winners" class="bg-cardDark gold-border rounded-2xl p-5 sm:p-6 shadow-luxury space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="font-display font-bold text-lg text-white tracking-wide">Recent Winners</h2>
+          <p class="text-xs text-zinc-400">Weekly prize is sent automatically to the winning Pass holder’s wallet</p>
+        </div>
+        <span class="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/20 font-mono text-xs text-amber-300">
+          Terra • phoenix-1
+        </span>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead>
+            <tr class="border-b border-zinc-800/90 text-xs text-zinc-400 uppercase">
+              <th class="py-3 pr-4">Week</th>
+              <th class="py-3 px-4">Winning NFT</th>
+              <th class="py-3 px-4">Wallet</th>
+              <th class="py-3 px-4 text-right">Prize</th>
+              <th class="py-3 pl-4 text-right">Tx</th>
+            </tr>
+          </thead>
+          <tbody id="draws-table-body" class="divide-y divide-zinc-800/60 tabular-nums">
+            <!-- Populated by JS -->
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- FOOTER -->
+  <footer class="border-t border-amber-500/15 bg-[#050608] py-5 mt-8">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-zinc-500">
+      <div class="flex items-center gap-2">
+        <span class="font-display font-bold text-zinc-300 tracking-wider">HUNTER PASS</span>
+        <span>•</span>
+        <span>Stake your LUNA. Keep your Pass. Stay in the draw.</span>
+      </div>
+      <div class="flex items-center gap-4">
+        <a href="https://t.me/" target="_blank" rel="noopener noreferrer" class="text-sky-400 hover:text-sky-300 transition font-medium">
+          Telegram Announcements
+        </a>
+        <button onclick="openEntryGateModal()" class="text-zinc-400 hover:text-amber-300 transition underline underline-offset-4">
+          Entry Risks
+        </button>
+        <span class="font-mono text-[11px] text-zinc-500">Terra (phoenix-1)</span>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    // --- Pinata IPFS Original Hunter Pass NFT Artwork ---
+    const HUNTER_PASS_CID = 'bafybeiavf2ppu7fiyb6dj53y3wlujchg762dadrcshn7mz356cpjrjktwe';
+    const HUNTER_PASS_IMG_PRIMARY = `https://gateway.pinata.cloud/ipfs/${HUNTER_PASS_CID}`;
+    const HUNTER_PASS_IMG_FALLBACK = `https://ipfs.io/ipfs/${HUNTER_PASS_CID}`;
+
+    // Returns HTML string for the Hunter Pass image with fallback support
+    function getHunterPassArtwork(uid = 'main') {
+      return `
+        <img
+          src="${HUNTER_PASS_IMG_PRIMARY}"
+          onerror="if(!this.dataset.tried){this.dataset.tried='1';this.src='${HUNTER_PASS_IMG_FALLBACK}';}else{this.onerror=null;this.src='https://placehold.co/320x320/0F1117/F59E0B?text=HUNTER+PASS';}"
+          alt="Hunter Pass NFT"
+          class="w-full h-full object-cover block select-none"
+        />
+      `;
+    }
+
+    // --- Application State ---
+    const state = {
+      risksAccepted: false,
+      walletConnected: false,
+      walletShort: 'terra1...89x2',
+      walletFullShort: 'terra1hunter...89x2',
+      walletBalance: 5420,
+      totalStakedLuna: 148500,
+      totalActiveNfts: 142,
+      nextTokenId: 143,
+      weeklyPrize: 385.40,
+      ownedPasses: [
+        { id: 48 },
+        { id: 119 }
+      ],
+      redemptions: [],
+      pastDraws: [
+        { week: 18, passId: 74, winner: 'terra1k9x...42mp', prize: 382.80, tx: '8F4A...91C2', isNew: false },
+        { week: 17, passId: 112, winner: 'terra1q7v...9r3x', prize: 379.40, tx: '3C19...77E0', isNew: false },
+        { week: 16, passId: 29, winner: 'terra1z2w...6m8a', prize: 374.10, tx: '9A02...44B8', isNew: false },
+        { week: 15, passId: 95, winner: 'terra1p4n...2k7v', prize: 368.60, tx: '5E81...10D4', isNew: false },
+        { week: 14, passId: 13, winner: 'terra1m8c...5t9q', prize: 361.90, tx: '2D74...63F1', isNew: false }
+      ],
+      countdownSeconds: (4 * 86400) + (14 * 3600) + (32 * 60)
+    };
+
+    // Pads token numbers to 3 digits (e.g., 48 -> 048)
+    function formatId(num) {
+      return String(num).padStart(3, '0');
+    }
+
+    // Displays a non-blocking toast notification at the bottom-right
+    function showToast(message, type = 'gold') {
+      try {
+        const container = document.getElementById('toast-container');
+        if (!container) return;
+
+        const toast = document.createElement('div');
+        const borderClass = type === 'error'
+          ? 'border-red-500/40 text-red-200'
+          : 'border-amber-500/40 text-amber-100';
+        const dotClass = type === 'error' ? 'bg-red-400' : 'bg-amber-400';
+
+        toast.className = `pointer-events-auto bg-[#11141E]/95 backdrop-blur-xl border ${borderClass} rounded-xl px-4 py-3 shadow-2xl text-xs sm:text-sm flex items-center gap-2.5 transition-all duration-300 translate-y-2 opacity-0`;
+        toast.innerHTML = `<span class="w-2 h-2 rounded-full ${dotClass} shrink-0"></span><span>${message}</span>`;
+        container.appendChild(toast);
+
+        requestAnimationFrame(() => toast.classList.remove('translate-y-2', 'opacity-0'));
+        setTimeout(() => {
+          toast.classList.add('opacity-0', 'translate-y-2');
+          setTimeout(() => toast.remove(), 300);
+        }, 3400);
+      } catch (err) {
+        console.error('Toast notification error:', err);
+      }
+    }
+
+    // --- Entry Risk Modal Controls ---
+    function openEntryGateModal() {
+      const modal = document.getElementById('entry-gate-modal');
+      const checkbox = document.getElementById('risk-consent-checkbox');
+      const btn = document.getElementById('modal-connect-btn');
+
+      checkbox.checked = state.risksAccepted;
+      btn.disabled = !checkbox.checked;
+      modal.classList.remove('hidden');
+    }
+
+    function closeEntryGateReadOnly() {
+      document.getElementById('entry-gate-modal').classList.add('hidden');
+    }
+
+    function handleRiskCheckboxChange() {
+      const checked = document.getElementById('risk-consent-checkbox').checked;
+      document.getElementById('modal-connect-btn').disabled = !checked;
+    }
+
+    function approveAndConnectWallet() {
+      const checked = document.getElementById('risk-consent-checkbox').checked;
+      if (!checked) return;
+
+      state.risksAccepted = true;
+      state.walletConnected = true;
+      document.getElementById('entry-gate-modal').classList.add('hidden');
+
+      renderMetricsAndOdds();
+      renderWalletAndPasses();
+
+      showToast(`Risks accepted • Keplr connected (${state.walletFullShort} • ${state.walletBalance.toLocaleString('en-US')} LUNA)`);
+    }
+
+    function handleHeaderWalletClick() {
+      if (!state.walletConnected) {
+        openEntryGateModal();
+      } else {
+        state.walletConnected = false;
+        renderMetricsAndOdds();
+        renderWalletAndPasses();
+        showToast('Wallet disconnected.');
+      }
+    }
+
+    // --- Top KPI & Active Win Odds Calculation ---
+    function renderMetricsAndOdds() {
+      try {
+        document.getElementById('stat-total-staked').textContent = state.totalStakedLuna.toLocaleString('en-US');
+        document.getElementById('stat-active-nfts').textContent = state.totalActiveNfts.toLocaleString('en-US');
+        document.getElementById('stat-weekly-prize').textContent = state.weeklyPrize.toFixed(2);
+
+        document.getElementById('next-token-id').textContent = formatId(state.nextTokenId);
+        const showcaseLabel = document.getElementById('nft-showcase-id');
+        if (showcaseLabel) {
+          showcaseLabel.textContent = `PASS #${formatId(state.nextTokenId)}`;
+        }
+        document.getElementById('next-draw-num').textContent = state.pastDraws[0].week + 1;
+
+        const userCount = state.walletConnected ? state.ownedPasses.length : 0;
+        const totalCount = state.totalActiveNfts;
+        const singlePassPct = totalCount > 0 ? (1 / totalCount) * 100 : 0;
+        const userPct = totalCount > 0 ? (userCount / totalCount) * 100 : 0;
+
+        document.getElementById('odds-total-nfts').textContent = totalCount.toLocaleString('en-US');
+        document.getElementById('odds-user-nfts').textContent = userCount;
+        document.getElementById('odds-percentage-value').textContent = `${userPct.toFixed(2)}%`;
+        document.getElementById('odds-progress-bar').style.width = `${Math.min(100, userPct)}%`;
+        document.getElementById('odds-badge').textContent = `${userCount} / ${totalCount}`;
+
+        const helperText = document.getElementById('odds-helper-text');
+        const ratioText = document.getElementById('odds-ratio-text');
+
+        if (!state.walletConnected) {
+          helperText.textContent = 'Connect wallet to calculate your live win odds';
+          ratioText.textContent = `1 Pass = ${singlePassPct.toFixed(2)}%`;
+        } else if (userCount > 0) {
+          const oneInX = Math.max(1, Math.round(totalCount / userCount));
+          helperText.textContent = `Each Pass adds +${singlePassPct.toFixed(2)}% win chance`;
+          ratioText.textContent = `~1 in ${oneInX} odds`;
+        } else {
+          helperText.textContent = `Mint a Pass to enter (1 Pass = ${singlePassPct.toFixed(2)}%)`;
+          ratioText.textContent = 'No active Passes';
+        }
+      } catch (err) {
+        console.error('Metrics render error:', err);
+      }
+    }
+
+    // --- Wallet, Active Passes & 28-Day Redemption Queue ---
+    function renderWalletAndPasses() {
+      try {
+        const walletBtnText = document.getElementById('wallet-btn-text');
+        const balanceDisplay = document.getElementById('wallet-balance-display');
+        const ownedBadge = document.getElementById('owned-count-badge');
+        const passesContainer = document.getElementById('owned-passes-container');
+        const redemptionCard = document.getElementById('redemption-card');
+        const redemptionList = document.getElementById('redemption-list');
+
+        if (!state.walletConnected) {
+          walletBtnText.textContent = 'Connect Keplr';
+          balanceDisplay.textContent = 'Disconnected';
+          balanceDisplay.className = 'font-mono font-medium text-zinc-400';
+          ownedBadge.textContent = 'Disconnected';
+
+          passesContainer.innerHTML = `
+            <div class="bg-[#090A0F] border border-dashed border-zinc-800 rounded-xl p-5 text-center space-y-3">
+              <p class="text-xs text-zinc-400">
+                Approve entry risks and connect your Keplr wallet to view your Hunter Passes and active win odds.
+              </p>
+              <button onclick="openEntryGateModal()"
+                      class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-semibold transition">
+                Connect Keplr
+              </button>
+            </div>
+          `;
+        } else {
+          walletBtnText.textContent = `${state.walletShort} • ${state.walletBalance.toLocaleString('en-US')} LUNA`;
+          balanceDisplay.textContent = `${state.walletBalance.toLocaleString('en-US')} LUNA`;
+          balanceDisplay.className = 'font-mono font-bold text-amber-400';
+          ownedBadge.textContent = `${state.ownedPasses.length} Pass`;
+
+          if (state.ownedPasses.length === 0) {
+            passesContainer.innerHTML = `
+              <div class="bg-[#090A0F] border border-zinc-800 rounded-xl p-4 text-center text-xs text-zinc-400">
+                No active Hunter Passes in your wallet. Mint one on the left.
+              </div>
+            `;
+          } else {
+            passesContainer.innerHTML = state.ownedPasses.map(pass => `
+              <div class="bg-[#090A0F] border border-zinc-800/90 hover:border-amber-500/35 rounded-xl p-3 flex items-center justify-between gap-3 transition">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div class="w-[52px] h-[52px] rounded-lg border border-amber-500/50 overflow-hidden bg-zinc-950 shrink-0 shadow-sm">
+                    ${getHunterPassArtwork('pass-' + pass.id)}
+                  </div>
+                  <div class="truncate">
+                    <div class="font-display font-bold text-sm text-white truncate">Hunter Pass #${formatId(pass.id)}</div>
+                    <div class="text-[11px] text-emerald-400 flex items-center gap-1.5 mt-0.5">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                      Active in Draw
+                    </div>
+                  </div>
+                </div>
+
+                <button onclick="exitHunterPass(${pass.id})"
+                        class="shrink-0 py-2 px-3 rounded-lg bg-zinc-900 hover:bg-amber-500/15 text-zinc-200 hover:text-amber-300 border border-zinc-700/80 hover:border-amber-500/35 text-xs font-semibold transition">
+                  Burn (900 LUNA)
+                </button>
+              </div>
+            `).join('');
+          }
+        }
+
+        // 28-Day Redemption Queue
+        if (state.redemptions.length === 0) {
+          redemptionCard.classList.add('hidden');
+        } else {
+          redemptionCard.classList.remove('hidden');
+          redemptionList.innerHTML = state.redemptions.map(item => {
+            const pct = Math.max(4, Math.min(100, Math.round((item.daysElapsed / item.totalDays) * 100)));
+            const statusLine = `Day ${item.daysElapsed} / ${item.totalDays} • 7 Days Extra Stake + 21 Days Unbonding`;
+
+            return `
+              <div class="bg-[#090A0F] border border-zinc-800/90 rounded-xl p-3.5 space-y-2">
+                <div class="flex items-center justify-between text-xs">
+                  <span class="font-mono font-bold text-amber-400">Hunter Pass #${formatId(item.id)}</span>
+                  <span class="font-mono text-[11px] text-emerald-400">900 LUNA</span>
+                </div>
+                <p class="text-[11px] text-zinc-300 leading-snug">${statusLine}</p>
+                <div class="w-full h-1.5 bg-zinc-900 rounded-full overflow-hidden">
+                  <div class="bg-gradient-to-r from-amber-400 to-amber-500 h-full rounded-full transition-all duration-500" style="width: ${pct}%"></div>
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+      } catch (err) {
+        console.error('Wallet/passes render error:', err);
+      }
+    }
+
+    // --- Recent Winners Table ---
+    function renderPastDraws() {
+      try {
+        const tbody = document.getElementById('draws-table-body');
+        tbody.innerHTML = state.pastDraws.map((draw, idx) => `
+          <tr class="${draw.isNew && idx === 0 ? 'bg-amber-500/[0.08] border-l-2 border-l-amber-400' : 'hover:bg-zinc-900/45'} transition">
+            <td class="py-3.5 pr-4 font-mono text-xs text-zinc-300">
+              Week #${draw.week}
+            </td>
+            <td class="py-3.5 px-4 font-mono font-bold text-amber-400">Pass #${formatId(draw.passId)}</td>
+            <td class="py-3.5 px-4 font-mono text-xs text-zinc-400">${draw.winner}</td>
+            <td class="py-3.5 px-4 text-right font-mono font-bold text-emerald-400">${draw.prize.toFixed(2)} LUNA</td>
+            <td class="py-3.5 pl-4 text-right">
+              <a href="https://finder.terra.money/mainnet" target="_blank" rel="noopener noreferrer"
+                 class="inline-flex items-center gap-1 font-mono text-xs text-zinc-400 hover:text-amber-400 transition">
+                <span>${draw.tx}</span>
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25" />
+                </svg>
+              </a>
+            </td>
+          </tr>
+        `).join('');
+      } catch (err) {
+        console.error('Draws table render error:', err);
+      }
+    }
+
+    // --- Mint & Burn Interactions ---
+    function mintHunterPass() {
+      if (!state.walletConnected) {
+        openEntryGateModal();
+        return;
+      }
+
+      if (state.walletBalance < 1000) {
+        showToast('Insufficient LUNA balance.', 'error');
+        return;
+      }
+
+      const mintedId = state.nextTokenId;
+      state.walletBalance -= 1000;
+      state.totalStakedLuna += 1000;
+      state.totalActiveNfts += 1;
+      state.weeklyPrize += 2.60;
+      state.nextTokenId += 1;
+      state.ownedPasses.unshift({ id: mintedId });
+
+      renderMetricsAndOdds();
+      renderWalletAndPasses();
+
+      const newOdds = ((state.ownedPasses.length / state.totalActiveNfts) * 100).toFixed(2);
+      showToast(`Hunter Pass #${formatId(mintedId)} minted! Active win chance: ${newOdds}%`);
+    }
+
+    // Instant Burn Action
+    function exitHunterPass(passId) {
+      state.ownedPasses = state.ownedPasses.filter(p => p.id !== passId);
+      state.totalActiveNfts = Math.max(1, state.totalActiveNfts - 1);
+      state.totalStakedLuna = Math.max(1000, state.totalStakedLuna - 900);
+      state.weeklyPrize = Math.max(2.60, state.weeklyPrize - 2.34);
+      state.redemptions.unshift({
+        id: passId,
+        daysElapsed: 1,
+        totalDays: 28,
+        amount: 900
+      });
+
+      renderMetricsAndOdds();
+      renderWalletAndPasses();
+
+      showToast(`Hunter Pass #${formatId(passId)} burned! 28-day redemption started (900 LUNA).`);
+    }
+
+    function simulateWeeklyDraw() {
+      const weeklyPrize = state.weeklyPrize;
+      const nextWeek = state.pastDraws[0].week + 1;
+
+      const userIds = state.walletConnected ? state.ownedPasses.map(p => p.id) : [];
+      let randomPassId;
+
+      if (userIds.length > 0 && Math.random() < (userIds.length / state.totalActiveNfts) * 2.5) {
+        randomPassId = userIds[Math.floor(Math.random() * userIds.length)];
+      } else {
+        randomPassId = Math.floor(Math.random() * state.totalActiveNfts) + 1;
+      }
+
+      const isUserWinner = state.walletConnected && userIds.includes(randomPassId);
+      const winnerAddr = isUserWinner
+        ? state.walletFullShort
+        : `terra1${Math.random().toString(36).substring(2, 5)}...${Math.random().toString(36).substring(2, 6)}`;
+      const fakeTx = `${Math.random().toString(16).substring(2, 6).toUpperCase()}...${Math.random().toString(16).substring(2, 6).toUpperCase()}`;
+
+      state.pastDraws.forEach(d => { d.isNew = false; });
+      state.pastDraws.unshift({
+        week: nextWeek,
+        passId: randomPassId,
+        winner: winnerAddr,
+        prize: weeklyPrize,
+        tx: fakeTx,
+        isNew: true
+      });
+
+      if (isUserWinner) {
+        state.walletBalance += Math.round(weeklyPrize);
+        renderWalletAndPasses();
+      }
+
+      renderMetricsAndOdds();
+      renderPastDraws();
+
+      showToast(`Week #${nextWeek} Winner: Pass #${formatId(randomPassId)} (${weeklyPrize.toFixed(2)} LUNA)`);
+    }
+
+    // Live countdown timer for the next weekly draw
+    function startCountdown() {
+      const updateText = () => {
+        const d = Math.floor(state.countdownSeconds / 86400);
+        const h = Math.floor((state.countdownSeconds % 86400) / 3600);
+        const m = Math.floor((state.countdownSeconds % 3600) / 60);
+
+        document.getElementById('countdown-display').textContent =
+          `${String(d).padStart(2, '0')}d ${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m`;
+      };
+
+      updateText();
+      setInterval(() => {
+        state.countdownSeconds = state.countdownSeconds > 0 ? state.countdownSeconds - 1 : 7 * 86400;
+        updateText();
+      }, 1000);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('modal-art-slot').innerHTML = getHunterPassArtwork('modal');
+      document.getElementById('header-art-slot').innerHTML = getHunterPassArtwork('header');
+      document.getElementById('hero-art-slot').innerHTML = getHunterPassArtwork('hero');
+
+      renderMetricsAndOdds();
+      renderWalletAndPasses();
+      renderPastDraws();
+      startCountdown();
+      openEntryGateModal();
+    });
+  </script>
+</body>
+</html>
