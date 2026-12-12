@@ -1,3 +1,4 @@
+
 name: Build CosmWasm Contract
 
 on:
@@ -10,10 +11,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Generate Cargo.lock
-        run: cargo generate-lockfile --manifest-path contracts/Cargo.toml
+      - name: Generate compatible lockfile
+        working-directory: contracts
+        run: |
+          cargo generate-lockfile
+          cargo update -p base64ct --precise 1.7.3
+          cargo tree -i base64ct
 
       - name: Build and optimize hunter_pass.wasm
         run: |
