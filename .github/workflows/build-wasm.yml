@@ -41,11 +41,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          docker run --rm \\
-            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \\
-            --workdir /code \\
-            --entrypoint cargo \\
-            cosmwasm/optimizer:0.16.0 \\
+          docker run --rm \
+            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
+            --workdir /code \
+            --entrypoint cargo \
+            cosmwasm/optimizer:0.16.0 \
             test --locked
 
       # 4. CosmWasm sözleşmesini derle ve optimize et
