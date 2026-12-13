@@ -62,6 +62,7 @@ pub struct JackpotBalanceResponse {
 }
 const CONFIG: Item<VaultConfig> = Item::new("vault_config");
 const PROTOCOL_FEE_BPS: u16 = 1000;
+const PROTOCOL_FEE_RECIPIENT: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum TokenExecute {
@@ -102,10 +103,13 @@ fn token_balance(deps: Deps, env: &Env, cfg: &VaultConfig) -> StdResult<Uint128>
 pub fn instantiate(deps: DepsMut, env: Env, info: MessageInfo, msg: InstantiateMsg) -> StdResult<Response> {
     ensure_test(&env)?;
     no_native_funds(&info)?;
+    if msg.protocol_fee_recipient != PROTOCOL_FEE_RECIPIENT {
+        return Err(StdError::generic_err("Protocol fee recipient must match the fixed deployment address."));
+    }
     let cfg = VaultConfig {
         principal_contract: deps.api.addr_validate(&msg.principal_contract)?,
         amp_luna_token: deps.api.addr_validate(&msg.amp_luna_token)?,
-        protocol_fee_recipient: deps.api.addr_validate(&msg.protocol_fee_recipient)?,
+        protocol_fee_recipient: deps.api.addr_validate(PROTOCOL_FEE_RECIPIENT)?,
         protocol_fee_bps: PROTOCOL_FEE_BPS,
     };
     if cfg.principal_contract == cfg.amp_luna_token
@@ -217,13 +221,13 @@ mod tests {
                 }).unwrap())),
             _ => panic!("Unexpected token query"),
         });
-        let msg = InstantiateMsg { principal_contract: "principal".into(), amp_luna_token: "amplunatest".into(), protocol_fee_recipient: "protocolwallet".into() };
+        let msg = InstantiateMsg { principal_contract: "principal".into(), amp_luna_token: "amplunatest".into(), protocol_fee_recipient: PROTOCOL_FEE_RECIPIENT.into() };
         assert!(instantiate(deps.as_mut(), env.clone(), mock_info("creator", &coins(1,"uluna")), msg.clone()).is_err());
         let mut mainnet = env.clone();
         mainnet.block.chain_id = "phoenix-1".into();
         assert!(instantiate(deps.as_mut(), mainnet, mock_info("creator", &[]), msg.clone()).is_err());
         let mut invalid = msg.clone();
-        invalid.protocol_fee_recipient = "principal".into();
+        invalid.protocol_fee_recipient = "anotherwallet".into();
         assert!(instantiate(deps.as_mut(), env.clone(), mock_info("creator", &[]), invalid).is_err());
         instantiate(deps.as_mut(), env.clone(), mock_info("creator", &[]), msg).unwrap();
         let receive = ExecuteMsg::Receive(Cw20ReceiveMsg { sender: "principal".into(), amount: Uint128::new(10), msg: Binary::default() });
@@ -239,7 +243,7 @@ mod tests {
                 assert!(funds.is_empty());
                 let transfer: TokenExecute = from_json(msg).unwrap();
                 assert_eq!(transfer, TokenExecute::Transfer {
-                    recipient: "protocolwallet".into(), amount: Uint128::new(1),
+                    recipient: PROTOCOL_FEE_RECIPIENT.into(), amount: Uint128::new(1),
                 });
             }
             _ => panic!("Only the fixed CW20 fee transfer is permitted."),
@@ -255,6 +259,6 @@ mod tests {
             e
         }, QueryMsg::Config {}).unwrap()).unwrap();
         assert_eq!(cfg.protocol_fee_bps, 1000);
-        assert_eq!(cfg.protocol_fee_recipient.as_str(), "protocolwallet");
+        assert_eq!(cfg.protocol_fee_recipient.as_str(), PROTOCOL_FEE_RECIPIENT);
     }
 }
