@@ -239,6 +239,7 @@ pub enum ExecuteMsg {
     ConvertRewards {},
     StartDraw {},
     ResolveDraw { signature: Binary },
+    ProcessPayouts {},
 
     UpdateValidator { new_validator: String, redelegate_uluna: Option<Uint128> },
     UpdateConfig {
@@ -287,6 +288,8 @@ pub enum QueryMsg {
     GetRedemption { token_id: u64 },
     GetUserRedemptions { owner: String },
     GetRecentDraws { limit: Option<u32> },
+    GetPayoutStatus {},
+    GetRecentNumberDraws { limit: Option<u32> },
     GetDrawStatus {},
 }
 
@@ -313,9 +316,47 @@ pub struct DrawsResponse {
 // Depolama Alanlari
 pub const CONFIG: Item<Config> = Item::new("config");
 const JACKPOT_VAULT: Item<cosmwasm_std::Addr> = Item::new("jackpot_vault_address");
+const MATCHING_NFTS: Map<(u64, u64), ()> = Map::new("matching_nfts_653");
+const DRAW_POT: Item<Uint128> = Item::new("draw_pot_amp");
+const PAYOUT: Item<NumberDraw> = Item::new("number_draw_payout");
+const NUMBER_DRAWS: Map<u64, NumberDraw> = Map::new("number_draw_history");
+const PAYOUT_BATCH_SIZE: usize = 25;
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct NumberDraw {
+    pub week: u64,
+    pub target_round: u64,
+    pub numbers: [u8; 6],
+    pub pot_amp: Uint128,
+    pub winner_count: u64,
+    pub share_amp: Uint128,
+    pub processed: u64,
+    pub paid_amp: Uint128,
+    pub last_token_id: Option<u64>,
+}
+#[derive(Serialize, Deserialize)]
+struct VaultBalanceResponse {
+    available_amp_luna: Uint128,
+    reserved_amp_luna: Uint128,
+}
+#[derive(Serialize, Deserialize)]
+struct WinnerPayment { token_id: u64, recipient: String }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum VaultQuery { Config {} }
+enum VaultExecute {
+    ReserveDraw { week: u64, expected_pot: Uint128 },
+    SetWinners { week: u64, winner_count: u64 },
+    PayBatch { week: u64, winners: Vec<WinnerPayment> },
+}
+fn vault_message(vault: &cosmwasm_std::Addr, msg: &VaultExecute) -> StdResult<WasmMsg> {
+    Ok(WasmMsg::Execute { contract_addr: vault.to_string(), msg: to_json_binary(msg)?, funds: vec![] })
+}
+fn no_draw_funds(info: &MessageInfo) -> StdResult<()> {
+    if !info.funds.is_empty() { return Err(StdError::generic_err("Draw operations accept no funds.")); }
+    Ok(())
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum VaultQuery { Config {}, JackpotBalance {} }
 #[derive(Serialize, Deserialize)]
 struct VaultConfigResponse {
     principal_contract: cosmwasm_std::Addr,
@@ -590,19 +631,22 @@ pub fn execute(
 
         ExecuteMsg::ProcessDueUnstakes { limit } => execute_process_due_unstakes(deps, env, limit),
         ExecuteMsg::ClaimRedemption { token_id } => execute_claim_redemption(deps, env, info, token_id),
-        // This legacy branch has a single-ID native-LUNA draw. Never run it
-        // for numbered passes. A separate audited 6/53 + ampLUNA engine is required.
+        // Draw settlement uses a fixed Quicknet round and a separate ampLUNA vault.
         ExecuteMsg::BindJackpotVault { vault } => bind_jackpot_vault(deps, env, info, vault),
         ExecuteMsg::HarvestRewards {} => harvest_rewards(deps, env, info),
         ExecuteMsg::ConvertRewards {} => convert_rewards(deps, env, info),
         ExecuteMsg::StartDraw {} => {
-            if CONFIG.load(deps.storage)?.active_nft_count != 0 {
-                return Err(StdError::generic_err("6/53 draw engine is not implemented in this development contract."));
-            }
+            no_draw_funds(&info)?;
             execute_start_draw(deps, env)
         },
-        ExecuteMsg::ResolveDraw { signature: _ } =>
-            Err(StdError::generic_err("Legacy payout disabled; 6/53 ampLUNA draw engine required.")),
+        ExecuteMsg::ResolveDraw { signature } => {
+            no_draw_funds(&info)?;
+            execute_resolve_number_draw(deps, env, signature)
+        },
+        ExecuteMsg::ProcessPayouts {} => {
+            no_draw_funds(&info)?;
+            execute_process_payouts(deps, env)
+        },
         ExecuteMsg::UpdateValidator { new_validator, redelegate_uluna } => {
             execute_update_validator(deps, info, new_validator, redelegate_uluna)
         }
@@ -765,6 +809,7 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u
     let count = COMBINATION_COUNTS.may_load(deps.storage, combo)?.unwrap_or_default();
     COMBINATION_COUNTS.save(deps.storage, combo, &count.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Combination count overflow."))?)?;
+    MATCHING_NFTS.save(deps.storage, (combo, token_id), &())?;
     ACTIVE_TOKENS.save(deps.storage, token_id, &())?;
     ACTIVE_BY_INDEX.save(deps.storage, config.active_nft_count, &token_id)?;
     INDEX_BY_ACTIVE.save(deps.storage, token_id, &config.active_nft_count)?;
@@ -848,6 +893,7 @@ fn execute_burn_pass(
         .map_err(|err| StdError::generic_err(format!("CW721 burn: {err}")))?;
     ACTIVE_TOKENS.remove(deps.storage, token_id);
     let combo = combination_key(PASS_METADATA.load(deps.storage, token_id)?.numbers)?;
+    MATCHING_NFTS.remove(deps.storage, (combo, token_id));
     let remaining = COMBINATION_COUNTS.load(deps.storage, combo)?.checked_sub(1)
         .ok_or_else(|| StdError::generic_err("Combination count underflow."))?;
     if remaining == 0 { COMBINATION_COUNTS.remove(deps.storage, combo); }
@@ -1178,7 +1224,7 @@ fn execute_claim_redemption(
         .add_attribute("amount_uluna", entry.amount_uluna.to_string()))
 }
 
-/// Starts one weekly draw, fixes a future Quicknet round, and withdraws staking rewards.
+/// Starts a scheduled draw and reserves the deterministic pre-cutoff jackpot.
 fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     let mut config = CONFIG.load(deps.storage)?;
     let now = env.block.time.seconds();
@@ -1206,6 +1252,9 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     // Fixed beacon round from the scheduled Sunday, not the keeper's arrival time.
     let target_round = drand_round_for_timestamp(scheduled.checked_add(DRAND_DELAY_SECS)
         .ok_or_else(|| StdError::generic_err("Drand target timestamp overflow."))?)?;
+    let vault = JACKPOT_VAULT.load(deps.storage)?;
+    let balance: VaultBalanceResponse = deps.querier.query_wasm_smart(vault.clone(), &VaultQuery::JackpotBalance {})?;
+    if !balance.reserved_amp_luna.is_zero() { return Err(StdError::generic_err("Vault still has reserved funds.")); }
     PENDING_DRAW.save(deps.storage, &PendingDraw {
         week,
         target_round,
@@ -1215,11 +1264,123 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
         prize_uluna: None,
     })?;
     CONFIG.save(deps.storage, &config)?;
-    let response = start_reward_flow(deps, &env, &config, None, Some(week))?;
-    Ok(response
+    // All accepted inflows stop at the scheduled cutoff, even if the keeper
+    // starts late. The vault excludes unsynchronized CW20 transfers.
+    DRAW_POT.save(deps.storage, &balance.available_amp_luna)?;
+    Ok(Response::new()
+        .add_message(vault_message(&vault, &VaultExecute::ReserveDraw { week, expected_pot: balance.available_amp_luna })?)
         .add_attribute("action", "start_draw")
         .add_attribute("week", week.to_string())
         .add_attribute("drand_round", target_round.to_string()))
+}
+
+fn verify_quicknet(round: u64, signature: &Binary) -> StdResult<[u8; 32]> {
+    if signature.len() != 48 { return Err(StdError::generic_err("Invalid Quicknet signature length.")); }
+    let key: [u8; 96] = hex::decode(DRAND_QUICKNET_PUBLIC_KEY_HEX)
+        .map_err(|_| StdError::generic_err("Invalid configured public key."))?
+        .try_into().map_err(|_| StdError::generic_err("Invalid public key length."))?;
+    let verifier = G2PubkeyRfc::from_fixed(key)
+        .map_err(|_| StdError::generic_err("Invalid Quicknet public key."))?;
+    if !verifier.verify(round, b"", signature.as_slice())
+        .map_err(|_| StdError::generic_err("Invalid Quicknet proof."))? {
+        return Err(StdError::generic_err("Quicknet signature does not match the fixed round."));
+    }
+    Ok(derive_randomness(signature.as_slice()))
+}
+
+fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw) -> StdResult<()> {
+    let mut config = CONFIG.load(storage)?;
+    if config.current_week.checked_add(1) != Some(draw.week) || draw.processed != draw.winner_count {
+        return Err(StdError::generic_err("Incomplete or out-of-order settlement."));
+    }
+    config.current_week = draw.week;
+    CONFIG.save(storage, &config)?;
+    NUMBER_DRAWS.save(storage, draw.week, draw)?;
+    PAYOUT.remove(storage);
+    DRAW_POT.remove(storage);
+    PENDING_DRAW.remove(storage);
+    Ok(())
+}
+
+fn execute_resolve_number_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
+    let pending = PENDING_DRAW.load(deps.storage)?;
+    if PAYOUT.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Draw already verified."));
+    }
+    let ready = pending.target_round.checked_sub(1)
+        .and_then(|r| r.checked_mul(DRAND_PERIOD_SECS))
+        .and_then(|r| r.checked_add(DRAND_GENESIS_TIME))
+        .ok_or_else(|| StdError::generic_err("Invalid round time."))?;
+    if env.block.time.seconds() < ready {
+        return Err(StdError::generic_err("The fixed beacon round is not yet due."));
+    }
+    let pot = DRAW_POT.load(deps.storage)?;
+    let numbers = sample_six(verify_quicknet(pending.target_round, &signature)?)?;
+    let combo = combination_key(numbers)?;
+    let winner_count = COMBINATION_COUNTS.may_load(deps.storage, combo)?.unwrap_or_default();
+    let (share, _) = split_jackpot(pot, winner_count)?;
+    let vault = JACKPOT_VAULT.load(deps.storage)?;
+    let mut draw = NumberDraw {
+        week: pending.week, target_round: pending.target_round, numbers, pot_amp: pot,
+        winner_count, share_amp: share, processed: 0, paid_amp: Uint128::zero(), last_token_id: None,
+    };
+    let response = Response::new()
+        .add_message(vault_message(&vault, &VaultExecute::SetWinners { week: draw.week, winner_count })?)
+        .add_attribute("action", "verify_number_draw")
+        .add_attribute("week", draw.week.to_string())
+        .add_attribute("numbers", numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+        .add_attribute("winner_count", winner_count.to_string());
+    if share.is_zero() {
+        // No winners, or fewer micro-units than winning NFTs: all funds roll over.
+        draw.processed = winner_count;
+        finish_number_draw(deps.storage, &draw)?;
+    } else { PAYOUT.save(deps.storage, &draw)?; }
+    Ok(response)
+}
+
+fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
+    let mut draw = PAYOUT.load(deps.storage)?;
+    let pending = PENDING_DRAW.load(deps.storage)?;
+    if pending.week != draw.week || draw.share_amp.is_zero() {
+        return Err(StdError::generic_err("Invalid pending payout."));
+    }
+    let combo = combination_key(draw.numbers)?;
+    let start = draw.last_token_id.map(cw_storage_plus::Bound::exclusive);
+    let ids = MATCHING_NFTS.prefix(combo).keys(deps.storage, start, None, Order::Ascending)
+        .take(PAYOUT_BATCH_SIZE).collect::<StdResult<Vec<u64>>>()?;
+    let remaining = draw.winner_count.checked_sub(draw.processed)
+        .ok_or_else(|| StdError::generic_err("Payout count underflow."))?;
+    if ids.is_empty() || ids.len() as u64 > remaining || (ids.len() as u64) < remaining.min(PAYOUT_BATCH_SIZE as u64) {
+        return Err(StdError::generic_err("Winner index mismatch."));
+    }
+    let vault = JACKPOT_VAULT.load(deps.storage)?;
+    let mut winners = Vec::with_capacity(ids.len());
+    for id in ids {
+        if ACTIVE_TOKENS.may_load(deps.storage, id)?.is_none()
+            || PASS_METADATA.load(deps.storage, id)?.numbers != draw.numbers {
+            return Err(StdError::generic_err("Invalid indexed winner."));
+        }
+        // Ownership cannot change from the cutoff until the last batch.
+        let token = nft_contract().tokens.load(deps.storage, &id.to_string())?;
+        if token.owner != vault {
+            draw.paid_amp = draw.paid_amp.checked_add(draw.share_amp)?;
+        }
+        winners.push(WinnerPayment { token_id: id, recipient: token.owner.to_string() });
+        draw.last_token_id = Some(id);
+        draw.processed = draw.processed.checked_add(1)
+            .ok_or_else(|| StdError::generic_err("Payout count overflow."))?;
+    }
+    let response = Response::new()
+        .add_message(vault_message(&vault, &VaultExecute::PayBatch { week: draw.week, winners })?)
+        .add_attribute("action", "process_payouts")
+        .add_attribute("processed", draw.processed.to_string())
+        .add_attribute("paid_amp", draw.paid_amp.to_string());
+    if draw.processed == draw.winner_count { finish_number_draw(deps.storage, &draw)?; }
+    else { PAYOUT.save(deps.storage, &draw)?; }
+    // Any failed CW20 transfer reverts the entire batch and the cursor.
+    Ok(response)
 }
 
 fn drand_round_for_timestamp(timestamp: u64) -> StdResult<u64> {
@@ -1256,7 +1417,6 @@ fn uniform_index(seed: [u8; 32], count: usize) -> StdResult<usize> {
     Err(StdError::generic_err("Uniform index sampling did not converge."))
 }
 
-#[cfg(test)]
 fn sample_six(seed: [u8; 32]) -> StdResult<[u8; 6]> {
     let mut pool: Vec<u8> = (1..=53).collect();
     let mut result = [0u8; 6];
@@ -1269,7 +1429,6 @@ fn sample_six(seed: [u8; 32]) -> StdResult<[u8; 6]> {
     }
     canonical_numbers(result)
 }
-#[cfg(test)]
 fn split_jackpot(pot: Uint128, winners: u64) -> StdResult<(Uint128, Uint128)> {
     if winners == 0 { return Ok((Uint128::zero(), pot)); }
     let n = Uint128::from(winners);
@@ -1606,6 +1765,13 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
                 }
             }
             to_json_binary(&UserRedemptionsResponse { redemptions: list })
+        }
+        QueryMsg::GetPayoutStatus {} => to_json_binary(&PAYOUT.may_load(deps.storage)?),
+        QueryMsg::GetRecentNumberDraws { limit } => {
+            let draws = NUMBER_DRAWS.range(deps.storage, None, None, Order::Descending)
+                .take(limit.unwrap_or(10).min(50) as usize)
+                .map(|r| r.map(|(_, draw)| draw)).collect::<StdResult<Vec<_>>>()?;
+            to_json_binary(&draws)
         }
         QueryMsg::GetRecentDraws { limit } => {
             let max = limit.unwrap_or(10).min(50) as usize;
