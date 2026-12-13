@@ -1,9 +1,8 @@
-//! Transaction-level local chain simulation. The two Hunter Pass contracts
-//! are real Rust entrypoints; Eris is a controlled mock hub with real CW20-base.
+//! Transaction-level local chain simulation of the single Hunter Pass contract.
+//! Eris is a controlled mock hub with real CW20-base.
 //! The historical Quicknet proof is injected as a test fixture ONLY after the
 //! actual weekly StartDraw reserves the jackpot. No production override exists.
 use super::*;
-use crate::jackpot_vault as vault;
 use cosmwasm_std::{coins, Addr, Api, Decimal, Storage, Timestamp, Validator};
 use cw_multi_test::{AddressGenerator, AppBuilder, ContractWrapper, Executor, StakingInfo, WasmKeeper};
 use cw_multi_test::error::AnyResult;
@@ -92,7 +91,6 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     let token_id=app.store_code(Box::new(ContractWrapper::new(cw20_base::contract::execute,cw20_base::contract::instantiate,cw20_base::contract::query)));
     let hub_id=app.store_code(Box::new(ContractWrapper::new(hub_exec,hub_init,hub_query)));
     let principal_id=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_reply(reply).with_migrate(migrate)));
-    let vault_id=app.store_code(Box::new(ContractWrapper::new(vault::execute,vault::instantiate,vault::query).with_migrate(vault::migrate)));
     let token=app.instantiate_contract(token_id,admin.clone(),&cw20_base::msg::InstantiateMsg{
         name:"Mock ampLUNA".into(),symbol:"ampLUNA".into(),decimals:6,
         initial_balances:vec![Cw20Coin{address:bob.to_string(),amount:Uint128::new(100_000_001)}],
@@ -105,11 +103,6 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
         admin:None,validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
     },&[],"principal",Some(admin.to_string())).unwrap();
-    let v=app.instantiate_contract(vault_id,admin.clone(),&vault::InstantiateMsg{
-        principal_contract:p.to_string(),amp_luna_token:token.to_string(),protocol_fee_recipient:FEE.into(),
-    },&[],"jackpot",Some(admin.to_string())).unwrap();
-    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::BindJackpotVault{vault:v.to_string()},&[]).is_err());
-    app.execute_contract(admin.clone(),p.clone(),&ExecuteMsg::BindJackpotVault{vault:v.to_string()},&[]).unwrap();
     let sig=Binary::from(hex::decode(SIG).unwrap());
     let numbers=sample_six(verify_quicknet(123,&sig).unwrap()).unwrap();
     let other=if numbers==[1,2,3,4,5,6]{[1,2,3,4,5,7]}else{[1,2,3,4,5,6]};
@@ -120,10 +113,10 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::BurnPass{token_id:3},&[]).unwrap();
     assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).is_err());
     app.execute_contract(bob.clone(),token.clone(),&Cw20ExecuteMsg::Send{
-        contract:v.to_string(),amount:Uint128::new(100_000_001),msg:to_json_binary(&vault::ReceiveHook::DonateJackpot{}).unwrap()
+        contract:p.to_string(),amount:Uint128::new(100_000_001),msg:to_json_binary(&ReceiveHook::DonateJackpot{}).unwrap()
     },&[]).unwrap();
-    let vault_data=|app:&cw_multi_test::App| -> vault::JackpotBalanceResponse {
-        app.wrap().query_wasm_smart(v.clone(),&vault::QueryMsg::JackpotBalance{}).unwrap()
+    let vault_data=|app:&cw_multi_test::App| -> JackpotBalanceResponse {
+        app.wrap().query_wasm_smart(p.clone(),&QueryMsg::JackpotBalance{}).unwrap()
     };
     let balance=|app:&cw_multi_test::App,addr:&Addr| -> Uint128 {
         app.wrap().query_wasm_smart::<BalanceResponse>(token.clone(),&Cw20QueryMsg::Balance{address:addr.to_string()}).unwrap().balance
@@ -148,14 +141,14 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(reward(&app),Uint128::zero());
     assert_eq!(vault_data(&app).available_amp_luna,pot);
     assert_eq!(balance(&app,&Addr::unchecked(FEE)),fee);
-    assert_eq!(balance(&app,&p),Uint128::zero());
+    assert_eq!(balance(&app,&p),pot);
     app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW);b.height+=1;});
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).unwrap();
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{signature:Binary::from(vec![0u8;48])},&[]).is_err());
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{signature:sig},&[]).unwrap();
-    assert!(app.execute_contract(keeper.clone(),v.clone(),&vault::ExecuteMsg::PayBatch{week:1,winners:vec![vault::WinnerPayment{token_id:1,recipient:keeper.to_string()}]},&[]).is_err());
+    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::SyncDonations{},&[]).is_err());
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessPayouts{},&[]).unwrap();
     let share=Uint128::new(pot.u128()/2);
     assert_eq!(balance(&app,&alice),share);
@@ -177,7 +170,9 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount,alice_before+Uint128::new(90_000_000));
     assert!(app.execute_contract(alice,p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).is_err());
     assert_eq!(vault_data(&app).available_amp_luna,pot-share-share);
-    let cfg:Config=app.wrap().query_wasm_smart(p,&QueryMsg::GetConfig{}).unwrap();
+    let cfg:Config=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetConfig{}).unwrap();
     assert_eq!(cfg.pending_claim_uluna,Uint128::zero());
+    assert_eq!(balance(&app,&p),pot-share-share);
+    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::Receive(cw20::Cw20ReceiveMsg {sender:keeper.to_string(),amount:Uint128::new(1),msg:to_json_binary(&ReceiveHook::DonateJackpot{}).unwrap()}),&[]).is_err());
     println!("Integrated transaction flow: mint, stake donation, fee-free CW20 donation, harvest, failed/successful Bond, BLS proof, real CW20 payouts, unbond, claim and replay rejection passed");
 }
