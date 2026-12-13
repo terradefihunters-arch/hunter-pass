@@ -413,8 +413,8 @@
             <span class="font-mono text-xs text-emerald-400 shrink-0">900 LUNA</span>
           </div>
 
-          <div class="flex flex-wrap gap-2"><button onclick="processUnstaking()" class="gold-cta rounded-lg px-3 py-2 text-xs font-bold text-zinc-950">Manual Unbonding (Demo)</button><button onclick="advanceDemoDay()" class="border border-zinc-700 rounded-lg px-3 py-2 text-xs">Advance Demo Day</button></div>
-          <p class="text-xs text-zinc-400">Manual batches: up to 50 eligible Passes, at least 3 days apart. Eligible 4 days after burn. Claim opens 21 days after actual unstake.</p>
+          <div class="flex flex-wrap gap-2"><button onclick="advanceDemoDay()" class="border border-zinc-700 rounded-lg px-3 py-2 text-xs">Advance Demo Day</button></div>
+
           <div id="redemption-list" class="space-y-2.5">
             <!-- Populated by JS -->
           </div>
@@ -715,7 +715,7 @@
           redemptionList.innerHTML = state.redemptions.map(item => {
             const isMatured = item.unstakeTriggered && state.demoDay >= item.unlockDay;
             const pct = item.unstakeTriggered ? Math.min(100, Math.max(0, (state.demoDay - item.unlockDay + 21) / 21 * 100)) : 0;
-            const statusLine = isMatured ? 'Ready to claim' : item.unstakeTriggered ? `Unbonding: ${item.unlockDay - state.demoDay} days remaining` : state.demoDay < item.burnDay + 4 ? `Extra staking: ${item.burnDay + 4 - state.demoDay} days remaining` : 'Waiting for manual unstake';
+            const statusLine = isMatured ? 'Ready to claim' : item.unstakeTriggered ? `Unbonding: ${item.unlockDay - state.demoDay} days remaining` : state.demoDay < item.burnDay + 4 ? `Extra staking: ${item.burnDay + 4 - state.demoDay} days remaining` : 'Waiting for automatic unstake';
             return `
               <div class="bg-[#090A0F] border border-zinc-800/90 rounded-xl p-3.5 space-y-2.5">
                 <div class="flex items-center justify-between gap-2 text-xs">
@@ -819,14 +819,14 @@
 
     function advanceDemoDay() {
       state.demoDay++;
+      processUnstaking();
       renderWalletAndPasses();
       showToast('Demo day ' + state.demoDay);
     }
     function processUnstaking() {
-      if (!state.walletConnected) return showToast('Connect demo wallet first.', 'error');
-      if (state.demoDay - state.lastUnstakeDay < 3) return showToast('Wait until the next batch window.', 'error');
+      if (state.demoDay - state.lastUnstakeDay < 3) return;
       const due = state.redemptions.filter(r => !r.unstakeTriggered && state.demoDay >= r.burnDay + 4).slice(-50);
-      if (!due.length) return showToast('No eligible redemptions.');
+      if (!due.length) return;
       for (const r of due) { r.unstakeTriggered = true; r.unlockDay = state.demoDay + 21; }
       state.lastUnstakeDay = state.demoDay;
       state.totalStakedLuna -= due.reduce((sum,r) => sum+r.amount,0);
