@@ -456,6 +456,17 @@
   </main>
 
   <!-- FOOTER -->
+  <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
+    <div class="bg-cardDark gold-border rounded-2xl p-4 sm:p-5 space-y-3">
+      <h2 class="font-display font-bold text-white">Support Hunter Pass</h2>
+      <p class="text-xs text-zinc-400">Permanent donation. Only staking rewards fund prizes. No NFT or refund.</p>
+      <form class="flex flex-wrap gap-2" onsubmit="event.preventDefault(); donateAndStake();">
+        <input id="donation-amount" aria-label="Donation amount in LUNA" type="number" min="0.000001" step="0.000001" required placeholder="LUNA amount" class="min-w-0 flex-1 bg-black/30 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-white">
+        <button type="submit" class="gold-cta rounded-lg px-4 py-2 text-xs font-bold text-zinc-950">Donate &amp; Stake (Demo)</button>
+      </form>
+    </div>
+  </section>
+
   <footer class="border-t border-amber-500/15 bg-[#050608] py-5 mt-6 sm:mt-8">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-zinc-500 text-center sm:text-left">
       <div class="flex flex-wrap items-center justify-center sm:justify-start gap-2">
@@ -770,6 +781,22 @@
       } catch (err) {
         console.error('Draws table render error:', err);
       }
+    }
+
+    function donateAndStake() {
+      if (!state.walletConnected) { openEntryGateModal(); return; }
+      const input = document.getElementById('donation-amount');
+      const raw = input.value.trim();
+      if (!/^\d+(\.\d{1,6})?$/.test(raw)) return showToast('Enter a valid LUNA amount.', 'error');
+      const amount = Number(raw);
+      if (!Number.isFinite(amount) || amount <= 0 || amount > state.walletBalance) return showToast('Invalid amount or insufficient LUNA.', 'error');
+      if (!window.confirm('Permanently donate ' + amount + ' LUNA? No refund or NFT. Demo only.')) return;
+      state.walletBalance = Math.round((state.walletBalance - amount) * 1e6) / 1e6;
+      state.totalStakedLuna = Math.round((state.totalStakedLuna + amount) * 1e6) / 1e6;
+      input.value = '';
+      renderMetricsAndOdds();
+      renderWalletAndPasses();
+      showToast('Demo: ' + amount + ' LUNA donated and staked.');
     }
 
     function mintHunterPass() {
