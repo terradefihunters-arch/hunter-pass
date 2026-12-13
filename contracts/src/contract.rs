@@ -110,9 +110,9 @@ pub struct Config {
     pub nft_name: String,
     pub nft_symbol: String,
     pub base_token_uri: String,
-    /// Giris depozitosu (Varsayilan: 1,000 LUNA = 1_000_000_000 uluna)
+    /// Fixed 100 LUNA mint.
     pub entry_deposit_uluna: Uint128,
-    /// Cikis iadesi (Varsayilan: 900 LUNA = 900_000_000 uluna; farki kalici havuzda kalir)
+    /// Fixed nominal 90 LUNA redemption; 10 LUNA retained.
     pub exit_return_uluna: Uint128,
     /// Burn'den en erken unstake'e: 4 gun (batch bekleyisi en fazla 3 gun, bot calisirsa).
     pub extra_stake_secs: u64,
@@ -216,9 +216,9 @@ pub struct InstantiateMsg {
     pub nft_name: Option<String>,
     pub nft_symbol: Option<String>,
     pub base_token_uri: Option<String>,
-    /// Varsayilan: 1000000000 (1,000 LUNA). Test icin 1000000 (1 LUNA) verebilirsin.
+    /// Only 100000000 uluna accepted.
     pub entry_deposit_uluna: Option<Uint128>,
-    /// Varsayilan: 900000000 (900 LUNA). Test icin 900000 (0.9 LUNA) verebilirsin.
+    /// Only 90000000 uluna accepted.
     pub exit_return_uluna: Option<Uint128>,
     /// Varsayilan: 345600 (4 gun); 3-gunluk batch ritmiyle hedef 25-28 gun.
     pub extra_stake_secs: Option<u64>,
@@ -285,6 +285,7 @@ pub enum QueryMsg {
 
     GetConfig {},
     GetPassMetadata { token_id: u64 },
+    GetCombinationCount { numbers: [u8; 6] },
     GetNftCounts {},
     AllActiveTokens { start_after: Option<u64>, limit: Option<u32> },
     GetRedemption { token_id: u64 },
@@ -317,6 +318,11 @@ pub struct DrawsResponse {
 pub const CONFIG: Item<Config> = Item::new("config");
 pub const ACTIVE_TOKENS: Map<u64, ()> = Map::new("active_tokens");
 pub const REDEMPTIONS: Map<u64, RedemptionEntry> = Map::new("redemptions");
+// Outstanding exits only, ordered by due time rather than all historical NFTs.
+const DUE_EXITS: Map<(u64, u64), ()> = Map::new("due_exits_653");
+const BATCH_AMOUNTS: Map<u64, Uint128> = Map::new("batch_amounts_653");
+const MATURED_PRINCIPAL: Item<Uint128> = Item::new("matured_principal_653");
+const COMBINATION_COUNTS: Map<u64, u64> = Map::new("combination_counts_653");
 pub const DRAWS: Map<u64, DrawRecord> = Map::new("draws");
 pub const PENDING_DRAW: Item<PendingDraw> = Item::new("pending_draw");
 pub const PASS_TERMS: Map<u64, PassTerms> = Map::new("pass_terms");
@@ -373,6 +379,10 @@ fn canonical_numbers(mut numbers: [u8; 6]) -> StdResult<[u8; 6]> {
         return Err(StdError::generic_err("Choose six distinct numbers from 1 to 53."));
     }
     Ok(numbers)
+}
+// Six base-54 digits encode the canonical combination without collisions.
+fn combination_key(numbers: [u8; 6]) -> StdResult<u64> {
+    Ok(canonical_numbers(numbers)?.iter().fold(0u64, |k, n| k * 54 + u64::from(*n)))
 }
 fn fixed_terms(entry: Uint128, exit: Uint128) -> StdResult<()> {
     if entry != Uint128::new(DEFAULT_ENTRY_DEPOSIT_ULUNA)
@@ -451,6 +461,7 @@ pub fn instantiate(
     CONFIG.save(deps.storage, &config)?;
     REWARD_POOL.save(deps.storage, &Uint128::zero())?;
     NEXT_UNBONDING_BATCH.save(deps.storage, &1)?;
+    MATURED_PRINCIPAL.save(deps.storage, &Uint128::zero())?;
 
     nft_contract()
         .instantiate(
@@ -603,6 +614,10 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u
         )
         .map_err(|err| StdError::generic_err(format!("CW721 mint: {err}")))?;
     PASS_METADATA.save(deps.storage, token_id, &metadata)?;
+    let combo = combination_key(numbers)?;
+    let count = COMBINATION_COUNTS.may_load(deps.storage, combo)?.unwrap_or_default();
+    COMBINATION_COUNTS.save(deps.storage, combo, &count.checked_add(1)
+        .ok_or_else(|| StdError::generic_err("Combination count overflow."))?)?;
     ACTIVE_TOKENS.save(deps.storage, token_id, &())?;
     ACTIVE_BY_INDEX.save(deps.storage, config.active_nft_count, &token_id)?;
     INDEX_BY_ACTIVE.save(deps.storage, token_id, &config.active_nft_count)?;
@@ -685,6 +700,11 @@ fn execute_burn_pass(
         .burn(deps.branch(), env.clone(), info.clone(), token_id.to_string())
         .map_err(|err| StdError::generic_err(format!("CW721 burn: {err}")))?;
     ACTIVE_TOKENS.remove(deps.storage, token_id);
+    let combo = combination_key(PASS_METADATA.load(deps.storage, token_id)?.numbers)?;
+    let remaining = COMBINATION_COUNTS.load(deps.storage, combo)?.checked_sub(1)
+        .ok_or_else(|| StdError::generic_err("Combination count underflow."))?;
+    if remaining == 0 { COMBINATION_COUNTS.remove(deps.storage, combo); }
+    else { COMBINATION_COUNTS.save(deps.storage, combo, &remaining)?; }
     let index = INDEX_BY_ACTIVE.load(deps.storage, token_id)?;
     let last_index = config.active_nft_count.checked_sub(1)
         .ok_or_else(|| StdError::generic_err("Active pass index underflow."))?;
@@ -717,12 +737,16 @@ fn execute_burn_pass(
         claimed: false,
     };
     REDEMPTIONS.save(deps.storage, token_id, &entry)?;
+    DUE_EXITS.save(deps.storage, (unstake_at, token_id), &())?;
 
-    config.active_nft_count = config.active_nft_count.saturating_sub(1);
-    // The entire 1,000 LUNA remains bonded until the scheduled 900-LUNA
+    config.active_nft_count = config.active_nft_count.checked_sub(1)
+        .ok_or_else(|| StdError::generic_err("Active count underflow."))?;
+    // The entire 100 LUNA remains bonded until the scheduled 90-LUNA
     // undelegation actually executes. Burn does not unbond any principal.
-    config.pending_unstake_uluna += return_amount;
-    config.permanent_pool_uluna += pool_keep;
+    config.pending_unstake_uluna = config.pending_unstake_uluna.checked_add(return_amount)
+        .map_err(|_| StdError::generic_err("Pending exit overflow."))?;
+    config.permanent_pool_uluna = config.permanent_pool_uluna.checked_add(pool_keep)
+        .map_err(|_| StdError::generic_err("Permanent stake overflow."))?;
     CONFIG.save(deps.storage, &config)?;
 
     Ok(Response::new()
@@ -802,6 +826,26 @@ fn record_reward_delta(
 /// Group all due exits for one validator into ONE undelegation. Terra limits
 /// outstanding unbonding entries per (delegator, validator); a full batch
 /// queue delays exit processing rather than reverting unrelated mint/draws.
+// Only the small outstanding-batch set is scanned. Maturity is a nominal
+// liability, never proof that the staking module delivered the full amount.
+fn settle_matured_batches(storage: &mut dyn cosmwasm_std::Storage, now: u64) -> StdResult<Uint128> {
+    let finished = UNBONDING_BATCHES.range(storage, None, None, Order::Ascending)
+        .filter_map(|item| match item {
+            Ok((id, at)) if at <= now => Some(Ok(id)),
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        }).collect::<StdResult<Vec<u64>>>()?;
+    let mut matured = MATURED_PRINCIPAL.may_load(storage)?.unwrap_or_default();
+    for id in finished {
+        let amount = BATCH_AMOUNTS.load(storage, id)?;
+        matured = matured.checked_add(amount)
+            .map_err(|_| StdError::generic_err("Matured liability overflow."))?;
+        BATCH_AMOUNTS.remove(storage, id);
+        UNBONDING_BATCHES.remove(storage, id);
+    }
+    MATURED_PRINCIPAL.save(storage, &matured)?;
+    Ok(matured)
+}
 fn collect_due_unstake_messages(
     storage: &mut dyn cosmwasm_std::Storage,
     now: u64,
@@ -819,34 +863,23 @@ fn collect_due_unstake_messages(
     }
     let mut config = CONFIG.load(storage)?;
 
-    // Garbage-collect completed batches and conservatively observe the
-    // seven-entry chain limit. We do not assert that slashed funds arrived.
-    let mut finished = Vec::new();
-    let mut ongoing = 0usize;
-    for item in UNBONDING_BATCHES.range(storage, None, None, Order::Ascending) {
-        let (id, finishes_at) = item?;
-        if finishes_at <= now {
-            finished.push(id);
-        } else {
-            ongoing += 1;
-        }
-    }
-    for id in finished {
-        UNBONDING_BATCHES.remove(storage, id);
-    }
+    settle_matured_batches(storage, now)?;
+    let ongoing = UNBONDING_BATCHES.keys(storage, None, None, Order::Ascending)
+        .collect::<StdResult<Vec<u64>>>()?.len();
     if ongoing >= MAX_UNBONDING_BATCHES {
         return Ok((None, Uint128::zero(), 0));
     }
 
-    let mut due = Vec::new();
-    for item in REDEMPTIONS.range(storage, None, None, Order::Ascending) {
-        let (_id, entry) = item?;
-        if !entry.unstaked_triggered && !entry.claimed && now >= entry.unstake_at {
-            due.push(entry);
-            if due.len() >= max_items {
-                break;
-            }
+    let keys = DUE_EXITS.keys(storage, None,
+        Some(cw_storage_plus::Bound::inclusive((now, u64::MAX))), Order::Ascending)
+        .take(max_items).collect::<StdResult<Vec<(u64, u64)>>>()?;
+    let mut due = Vec::with_capacity(keys.len());
+    for (_, id) in keys {
+        let entry = REDEMPTIONS.load(storage, id)?;
+        if entry.unstaked_triggered || entry.claimed || entry.unstake_at > now {
+            return Err(StdError::generic_err("Invalid pending exit index."));
         }
+        due.push(entry);
     }
     if due.is_empty() {
         return Ok((None, Uint128::zero(), 0));
@@ -869,6 +902,7 @@ fn collect_due_unstake_messages(
         total = total.checked_add(entry.amount_uluna)
             .map_err(|_| StdError::generic_err("Exit batch sum overflow."))?;
         REDEMPTIONS.save(storage, entry.token_id, &entry)?;
+        DUE_EXITS.remove(storage, (entry.unstake_at, entry.token_id));
     }
 
     config.total_staked_uluna = config.total_staked_uluna
@@ -885,6 +919,7 @@ fn collect_due_unstake_messages(
     NEXT_UNBONDING_BATCH.save(storage, &batch_id.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Batch counter overflow."))?)?;
     UNBONDING_BATCHES.save(storage, batch_id, &unlocks_at)?;
+    BATCH_AMOUNTS.save(storage, batch_id, &total)?;
     LAST_UNSTAKE_BATCH_AT.save(storage, &now)?;
     Ok((Some(CosmosMsg::Staking(StakingMsg::Undelegate {
         validator,
@@ -956,7 +991,13 @@ fn execute_claim_redemption(
     let reward_reserved = REWARD_POOL.may_load(deps.storage)?.unwrap_or_default();
     let liquid_balance = deps.querier
         .query_balance(&env.contract.address, &config.denom)?.amount;
-    let required = reward_reserved.checked_add(entry.amount_uluna)
+    let matured = settle_matured_batches(deps.storage, now)?;
+    if matured < entry.amount_uluna {
+        return Err(StdError::generic_err("Matured liability index mismatch."));
+    }
+    // A shortfall cannot be resolved by the first claimant consuming the
+    // remaining principal of other matured exits. Fail closed for all.
+    let required = reward_reserved.checked_add(matured)
         .map_err(|_| StdError::generic_err("Liquid reserve overflow."))?;
     if liquid_balance < required {
         return Err(StdError::generic_err(
@@ -965,6 +1006,8 @@ fn execute_claim_redemption(
     }
 
     entry.claimed = true;
+    MATURED_PRINCIPAL.save(deps.storage, &matured.checked_sub(entry.amount_uluna)
+        .map_err(|_| StdError::generic_err("Matured reserve underflow."))?)?;
     REDEMPTIONS.save(deps.storage, token_id, &entry)?;
 
     config.pending_claim_uluna = config.pending_claim_uluna
@@ -1066,6 +1109,27 @@ fn uniform_index(seed: [u8; 32], count: usize) -> StdResult<usize> {
     Err(StdError::generic_err("Uniform index sampling did not converge."))
 }
 
+#[cfg(test)]
+fn sample_six(seed: [u8; 32]) -> StdResult<[u8; 6]> {
+    let mut pool: Vec<u8> = (1..=53).collect();
+    let mut result = [0u8; 6];
+    for i in 0..6 {
+        let mut material = seed.to_vec();
+        material.extend_from_slice(b"HUNTER-PASS-6-53");
+        material.push(i as u8);
+        let j = uniform_index(derive_randomness(&material), pool.len())?;
+        result[i] = pool.swap_remove(j);
+    }
+    canonical_numbers(result)
+}
+#[cfg(test)]
+fn split_jackpot(pot: Uint128, winners: u64) -> StdResult<(Uint128, Uint128)> {
+    if winners == 0 { return Ok((Uint128::zero(), pot)); }
+    let n = Uint128::from(winners);
+    let share = pot.checked_div(n).map_err(|_| StdError::generic_err("Invalid winner count."))?;
+    let paid = share.checked_mul(n).map_err(|_| StdError::generic_err("Prize overflow."))?;
+    Ok((share, pot.checked_sub(paid).map_err(|_| StdError::generic_err("Prize underflow."))?))
+}
 /// Every staking mutation must pass through one of these two reply stages.
 /// No deposit, unbonded principal, or unsolicited Bank transfer is ever
 /// recorded as a prize merely because it sits in the contract balance.
@@ -1216,7 +1280,15 @@ fn execute_update_config(
 pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> {
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
     let mut config = CONFIG.load(deps.storage)?;
-
+    // No implicit migration of historical positions into the new indexes.
+    if config.next_token_id != 1 || !config.total_staked_uluna.is_zero()
+        || !config.pending_unstake_uluna.is_zero() || !config.pending_claim_uluna.is_zero()
+        || !config.permanent_pool_uluna.is_zero() || PENDING_DRAW.may_load(deps.storage)?.is_some()
+        || !REWARD_POOL.may_load(deps.storage)?.unwrap_or_default().is_zero() {
+        return Err(StdError::generic_err("Nonempty legacy pool requires audited migration."));
+    }
+    ensure_development_chain(&env)?;
+    MATURED_PRINCIPAL.save(deps.storage, &Uint128::zero())?;
     if let Some(deposit) = msg.new_entry_deposit_uluna {
         config.entry_deposit_uluna = deposit;
     }
@@ -1300,6 +1372,10 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             metadata: PASS_METADATA.load(deps.storage, token_id)?,
             active: ACTIVE_TOKENS.may_load(deps.storage, token_id)?.is_some(),
         }),
+        QueryMsg::GetCombinationCount { numbers } => {
+            let key = combination_key(numbers)?;
+            to_json_binary(&COMBINATION_COUNTS.may_load(deps.storage, key)?.unwrap_or_default())
+        }
         QueryMsg::GetNftCounts {} => {
             let config = CONFIG.load(deps.storage)?;
             let total_minted = config.next_token_id.checked_sub(1)
@@ -1809,6 +1885,7 @@ mod added_security_tests {
         init(deps.as_mut(), env.clone());
         let mut config = CONFIG.load(deps.as_ref().storage).unwrap();
         config.pending_claim_uluna = Uint128::new(90_000_000);
+        MATURED_PRINCIPAL.save(deps.as_mut().storage, &Uint128::new(90_000_000)).unwrap();
         CONFIG.save(deps.as_mut().storage, &config).unwrap();
         REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(100_000_000)).unwrap();
         REDEMPTIONS.save(deps.as_mut().storage, 1, &RedemptionEntry {
@@ -1987,6 +2064,7 @@ mod immutable_number_tests {
         execute(deps.as_mut(), env.clone(), mock_info("bob", &funds),
             ExecuteMsg::MintPass { numbers: [1,2,3,4,5,53] }).unwrap();
         assert_eq!(PASS_METADATA.load(deps.as_ref().storage, 2).unwrap().numbers, original.numbers);
+        assert_eq!(COMBINATION_COUNTS.load(deps.as_ref().storage, combination_key(original.numbers).unwrap()).unwrap(), 1);
         assert!(execute(deps.as_mut(), env, mock_info("bot", &[]), ExecuteMsg::StartDraw {}).is_err());
     }
 }
@@ -1994,6 +2072,27 @@ mod immutable_number_tests {
 #[cfg(test)]
 mod hunter_653_regression_tests {
     use super::*;
+    #[test]
+    fn six_numbers_are_unique_sorted_and_order_independent() {
+        assert_eq!(combination_key([53, 1, 22, 9, 10, 40]).unwrap(),
+                   combination_key([1, 9, 10, 22, 40, 53]).unwrap());
+        assert_ne!(combination_key([1, 2, 3, 4, 5, 16]).unwrap(),
+                   combination_key([1, 2, 3, 4, 5, 17]).unwrap());
+        for i in 0u64..512 {
+            let seed = derive_randomness(&i.to_be_bytes());
+            let numbers = sample_six(seed).unwrap();
+            assert_eq!(canonical_numbers(numbers).unwrap(), numbers);
+            assert_eq!(sample_six(seed).unwrap(), numbers);
+        }
+    }
+    #[test]
+    fn rollover_equal_share_and_dust() {
+        let pot = Uint128::new(100);
+        assert_eq!(split_jackpot(pot, 0).unwrap(), (Uint128::zero(), pot));
+        assert_eq!(split_jackpot(pot, 3).unwrap(), (Uint128::new(33), Uint128::new(1)));
+        assert_eq!(split_jackpot(pot, 1).unwrap(), (pot, Uint128::zero()));
+        assert_eq!(split_jackpot(Uint128::new(2), 3).unwrap(), (Uint128::zero(), Uint128::new(2)));
+    }
     #[test]
     fn fixed_terms_and_mainnet_guard() {
         assert!(fixed_terms(Uint128::new(100_000_000), Uint128::new(90_000_000)).is_ok());
