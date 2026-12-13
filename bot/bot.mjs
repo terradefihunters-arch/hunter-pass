@@ -62,16 +62,12 @@ async function draw() {
 // Harvest and conversion are independent transactions. A failed Eris
 // conversion never rolls back a successful staking reward collection.
 async function harvest() {
-  const vault = await query({ get_jackpot_vault: {} });
-  if (!vault) return;
   await send({ harvest_rewards: {} });
 }
 async function convert() {
   const status = await query({ get_draw_status: {} });
   const now = Date.parse((await client.getBlock()).header.time) / 1000;
   if (status.pending_draw || now >= Number(status.next_draw_at)) return;
-  const vault = await query({ get_jackpot_vault: {} });
-  if (!vault) return;
   const reserve = await query({ get_reward_reserve: {} });
   if (BigInt(reserve) === 0n) return;
   // No token, recipient, fee, or amount supplied by the keeper.
@@ -91,14 +87,10 @@ async function syncDonations() {
   const status = await query({ get_draw_status: {} });
   const now = Date.parse((await client.getBlock()).header.time) / 1000;
   if (status.pending_draw || now >= Number(status.next_draw_at)) return;
-  const vault = await query({ get_jackpot_vault: {} });
-  if (!vault) return;
-  const vc = await client.queryContractSmart(vault, {config:{}});
-  if (vc.principal_contract !== CONTRACT_ADDRESS || vc.amp_luna_token !== 'terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct' || vc.protocol_fee_bps !== 1000 || vc.protocol_fee_recipient !== 'terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y') throw new Error('Vault identity mismatch');
-  const balance = await client.queryContractSmart(vault,{jackpot_balance:{}});
+  const balance = await query({jackpot_balance:{}});
+  if (balance.token !== 'terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct' || balance.protocol_fee_bps !== 1000 || balance.protocol_fee_recipient !== 'terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y') throw new Error('Contract identity mismatch');
   if (BigInt(balance.unallocated_amp_luna) === 0n) return;
-  const result = await client.execute(account.address,vault,{sync_donations:{}},'auto');
-  console.log('sync_donations',result.transactionHash);
+  await send({sync_donations:{}});
 }
 let failed = false;
 try {
