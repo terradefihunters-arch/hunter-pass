@@ -6,9 +6,11 @@ const { RPC_URL, CONTRACT_ADDRESS, BOT_MNEMONIC, CHAIN_ID, GAS_PRICE } = process
 if (![RPC_URL, CONTRACT_ADDRESS, BOT_MNEMONIC, CHAIN_ID, GAS_PRICE].every(Boolean)) {
   throw new Error('Missing required environment settings');
 }
-// This branch does not yet contain audited ampLUNA settlement.
-if (CHAIN_ID === 'phoenix-1' || CHAIN_ID === 'columbus-5') {
-  throw new Error('Development keeper: Terra mainnet transactions disabled');
+// Production target is Terra Phoenix-1. Do not sign or broadcast from
+// this development branch before audit and explicit release.
+const AUDITED_RELEASE = false;
+if (CHAIN_ID !== 'phoenix-1' || !AUDITED_RELEASE) {
+  throw new Error('Phoenix-1 keeper: production transactions disabled until audited release');
 }
 const wallet = await DirectSecp256k1HdWallet.fromMnemonic(BOT_MNEMONIC, { prefix: 'terra' });
 const [account] = await wallet.getAccounts();
@@ -21,29 +23,50 @@ const send = async msg => {
   const result = await client.execute(account.address, CONTRACT_ADDRESS, msg, 'auto');
   console.log(Object.keys(msg)[0], result.transactionHash);
 };
-// Only empty scheduled weeks can be advanced by the development contract.
+// The keeper cannot select a round or recipients. It only relays the
+// signature for the exact on-chain round, and triggers bounded payouts.
 async function draw() {
-  const status = await query({ get_draw_status: {} });
-  if (status.pending_draw) throw new Error('Unresolved draw: audited settlement engine required');
+  let status = await query({ get_draw_status: {} });
   const now = Date.parse((await client.getBlock()).header.time) / 1000;
   if (!Number.isFinite(now)) throw new Error('Invalid chain block time');
-  if (now < Number(status.next_draw_at)) return;
-  const config = await query({ get_config: {} });
-  if (Number(config.active_nft_count) !== 0) {
-    throw new Error('6/53 ampLUNA settlement is not yet implemented; no payout attempted');
+  if (!status.pending_draw && now >= Number(status.next_draw_at)) {
+    await send({ start_draw: {} });
+    status = await query({ get_draw_status: {} });
   }
-  await send({ start_draw: {} });
+  if (!status.pending_draw) return;
+  let payout = await query({ get_payout_status: {} });
+  if (!payout) {
+    const round = Number(status.pending_draw.target_round);
+    if (!Number.isSafeInteger(round) || round < 1) throw new Error('Invalid fixed round');
+    if (now < 1692803367 + (round - 1) * 3) return;
+    const response = await fetch('https://api.drand.sh/v2/beacons/quicknet/rounds/' + round, {
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!response.ok) throw new Error('Drand round unavailable');
+    const proof = await response.json();
+    if (Number(proof.round) !== round || !/^[0-9a-fA-F]{96}$/.test(proof.signature)) {
+      throw new Error('Invalid Quicknet response');
+    }
+    await send({ resolve_draw: { signature: Buffer.from(proof.signature, 'hex').toString('base64') } });
+    payout = await query({ get_payout_status: {} });
+  }
+  // Bounded work per run. Each successful batch is committed independently.
+  for (let i = 0; payout && i < 10; i++) {
+    await send({ process_payouts: {} });
+    payout = await query({ get_payout_status: {} });
+  }
 }
 // Harvest and conversion are independent transactions. A failed Eris
 // conversion never rolls back a successful staking reward collection.
 async function harvest() {
-  if (CHAIN_ID !== 'pisco-1') return;
   const vault = await query({ get_jackpot_vault: {} });
   if (!vault) return;
   await send({ harvest_rewards: {} });
 }
 async function convert() {
-  if (CHAIN_ID !== 'pisco-1') return;
+  const status = await query({ get_draw_status: {} });
+  const now = Date.parse((await client.getBlock()).header.time) / 1000;
+  if (status.pending_draw || now >= Number(status.next_draw_at)) return;
   const vault = await query({ get_jackpot_vault: {} });
   if (!vault) return;
   const reserve = await query({ get_reward_reserve: {} });
@@ -63,7 +86,7 @@ async function unstake() {
 }
 let failed = false;
 try {
-  for (const task of [unstake, harvest, convert, draw]) {
+  for (const task of [unstake, draw, harvest, convert]) {
     try { await task(); } catch (error) {
       console.error(task.name, 'failed; retry next run');
       failed = true;
