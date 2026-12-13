@@ -1,5 +1,5 @@
 /* Hunter Pass: public Phoenix-1 read-only adapter. No signing/broadcast.
- * Fill both addresses only after reviewed deployment. Never use URL parameters
+ * Fill the single contract address only after reviewed deployment. Never use URL parameters
  * or wallet-supplied contract addresses. No development balances on main site.
  */
 (function(root){
@@ -8,7 +8,6 @@ const DEPLOYMENT=Object.freeze({
   chainId:"phoenix-1",
   lcd:"https://phoenix-lcd.terra.dev",
   principal:null,
-  vault:null,
   ampToken:"terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct",
   feeRecipient:"terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y"
 });
@@ -38,7 +37,7 @@ function encode(msg){
   return encodeURIComponent(out);
 }
 function makeReader(config,fetcher){
-  function configured(){return terraAddress(config.principal,true)&&terraAddress(config.vault,true)&&config.principal!==config.vault}
+  function configured(){return terraAddress(config.principal,true)}
   async function get(path){
     const response=await fetcher(config.lcd+path,{signal:AbortSignal.timeout(12000),cache:"no-store",credentials:"omit",referrerPolicy:"no-referrer"});
     assert(response.ok,"Terra LCD request failed");return response.json();
@@ -49,25 +48,25 @@ function makeReader(config,fetcher){
     assert(data&&Object.prototype.hasOwnProperty.call(data,"data"),"Missing smart query data");return data.data;
   }
   async function verify(){
-    assert(configured(),"Deployment addresses not configured");
+    assert(configured(),"Contract address not configured");
     const block=await get("/cosmos/base/tendermint/v1beta1/blocks/latest");
     const header=block?.block?.header||block?.sdk_block?.header;
     assert(header?.chain_id===config.chainId,"Incorrect Terra chain");
     const blockTime=Date.parse(header.time);assert(Number.isFinite(blockTime),"Invalid chain time");
     assert(Math.abs(Date.now()-blockTime)<300000,"Stale or future Terra block time");
-    const [bound,vc]=await Promise.all([smart(config.principal,{get_jackpot_vault:{}}),smart(config.vault,{config:{}})]);
-    assert(bound===config.vault&&vc?.principal_contract===config.principal&&vc?.amp_luna_token===config.ampToken&&vc?.protocol_fee_recipient===config.feeRecipient&&vc?.protocol_fee_bps===1000,"Contract pairing or fee config mismatch");
+    const jp=await smart(config.principal,{jackpot_balance:{}});
+    assert(jp?.token===config.ampToken&&jp?.protocol_fee_recipient===config.feeRecipient&&jp?.protocol_fee_bps===1000&&jp?.settlement_enabled===true,"Contract token or fee config mismatch");
     return blockTime;
   }
   async function publicData(){
     const blockTime=await verify();
     const [cfg,counts,status,vault,history,payout]=await Promise.all([
       smart(config.principal,{get_config:{}}),smart(config.principal,{get_nft_counts:{}}),
-      smart(config.principal,{get_draw_status:{}}),smart(config.vault,{jackpot_balance:{}}),
+      smart(config.principal,{get_draw_status:{}}),smart(config.principal,{jackpot_balance:{}}),
       smart(config.principal,{get_recent_number_draws:{limit:10}}),smart(config.principal,{get_payout_status:{}})
     ]);
     assert(cfg?.denom==="uluna"&&uint(cfg.entry_deposit_uluna)===100000000n&&uint(cfg.exit_return_uluna)===90000000n,"Unexpected principal terms");
-    assert(vault?.token===config.ampToken&&vault.settlement_enabled===true,"Unexpected jackpot token or disabled settlement");
+    assert(vault?.token===config.ampToken&&vault.settlement_enabled===true&&vault.protocol_fee_recipient===config.feeRecipient&&vault.protocol_fee_bps===1000,"Unexpected jackpot configuration");
     const actual=uint(vault.amp_luna_balance),available=uint(vault.available_amp_luna),reserved=uint(vault.reserved_amp_luna),unallocated=uint(vault.unallocated_amp_luna);
     assert(actual===available+reserved+unallocated,"Vault accounting mismatch");
     assert(Array.isArray(history)&&history.length<=10,"Invalid history");
@@ -110,7 +109,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   function balls(parent,nums){parent.replaceChildren();for(const n of nums)parent.append(node("span",n,"ball"+(n==="–"?" empty":"")))}
   function blankPublic(message){
     clock=null;for(const id of ["jackpot","stake","active-nfts","nextdraw","drawweek"])set(id,"—");
-    set("outcome","No verified result");set("payout-status","");set("chain-status",message);balls($("winning"),Array(6).fill("–"));
+    set("outcome","");set("payout-status","");set("chain-status",message);balls($("winning"),Array(6).fill("–"));
     const row=node("tr"),cell=node("td","No verified results","muted");cell.colSpan=6;row.append(cell);$("history").replaceChildren(row);
   }
   function tick(){
@@ -122,12 +121,12 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     set("nextdraw",Math.floor(remaining/86400)+"d "+String(Math.floor(remaining%86400/3600)).padStart(2,"0")+"h "+String(Math.floor(remaining%3600/60)).padStart(2,"0")+"m");
   }
   function renderPublic(d){
-    set("jackpot",units(d.vault.available_amp_luna));
+    set("jackpot",units(uint(d.vault.available_amp_luna)+uint(d.vault.reserved_amp_luna)));
     set("stake",units(d.cfg.total_staked_uluna));set("active-nfts",uint(d.counts.active).toLocaleString("en-US"));
 
     clock={blockTime:d.blockTime,observedAt:win.performance.now(),next:smallUint(d.status.next_draw_at),pending:!!d.status.pending_draw};tick();
     const last=d.history[0];balls($("winning"),last?last.numbers:Array(6).fill("–"));
-    set("drawweek",last?"Week "+last.week:"—");set("outcome",last?last.winner_count+" matching NFT(s)":"No settled number draw");
+    set("drawweek",last?"Week "+last.week:"");set("outcome",last?last.winner_count+" matching NFT(s)":"");
     set("payout-status",d.payout?"Automatic payouts: "+d.payout.processed+" / "+d.payout.winner_count:d.status.pending_draw?"Awaiting verified Drand result":"");
     const rows=d.history.map(draw=>{const tr=node("tr");for(const v of [draw.week,draw.numbers.join(" · "),draw.winner_count,units(draw.share_amp),units(uint(draw.pot_amp)-uint(draw.paid_amp)),draw.target_round])tr.append(node("td",v));return tr});
     if(!rows.length){const tr=node("tr"),td=node("td","No settled draws","muted");td.colSpan=6;tr.append(td);rows.push(tr)}
@@ -149,7 +148,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   }
   async function refreshPrivate(append=false){
     const id=++privateGeneration,account=owner;
-    if(!account){clearPrivate("Connect wallet to read your NFTs and redemptions.");return}
+    if(!account){clearPrivate("Connect Keplr");return}
     if(!reader.configured()){clearPrivate("");return}
     if(!append)clearPrivate("Reading wallet data…");
     privateBusy=true;$("more-passes").disabled=true;
@@ -166,14 +165,14 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   }
   async function refresh(){
     if(loading)return;loading=true;const id=++generation;
-    try{if(!reader.configured()){blankPublic("Phoenix-1 · Not deployed");return}const d=await reader.publicData();if(id===generation)renderPublic(d)}
+    try{if(!reader.configured()){blankPublic("Development preview");return}const d=await reader.publicData();if(id===generation)renderPublic(d)}
     catch(e){if(id===generation)blankPublic("Phoenix-1 contract data unavailable · Refresh to retry")}
     finally{loading=false}
   }
   $("chain-refresh").onclick=()=>{refresh();if(!privateBusy)refreshPrivate()};
   $("more-passes").onclick=()=>{if(privateNext&&!privateBusy)refreshPrivate(true)};
   $("more-exits").onclick=moreExits;
-  blankPublic("Phoenix-1 · Not deployed");refresh();
+  blankPublic("Development preview");refresh();
   win.setInterval(refresh,30000);win.setInterval(tick,1000);
   return {setOwner(address){owner=address||null;privateBusy=false;refreshPrivate()},refresh};
 }
