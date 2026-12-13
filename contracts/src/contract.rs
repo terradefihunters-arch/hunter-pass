@@ -28,27 +28,64 @@ const UNSTAKE_BATCH_SPACING_SECS: u64 = 3 * 86_400;
 const DEFAULT_EXTRA_STAKE_SECS: u64 = 4 * 86_400;
 const TERRA_UNBONDING_SECS: u64 = 21 * 86_400;
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
-// Unix epoch was Thursday. First Sunday 17:00 UTC = Sunday 20:00 UTC+3.
-const SUNDAY_DRAW_PHASE_SECS: u64 = 3 * 86_400 + 17 * 3_600;
+// Immutable calendar policy: Sunday 20:00 Berlin/Paris civil time.
+// EU seasonal rule: last Sunday of March through last Sunday of October.
+// Sunday evening is never an ambiguous or nonexistent local time.
+const DAY_SECS: u64 = 86_400;
 const MINT_CLOSE_BEFORE_SECS: u64 = 2 * 3_600;
 const MINT_CLOSE_AFTER_SECS: u64 = 4 * 3_600;
 
+fn leap_year(y: u64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn sunday_evening_draw(day: u64) -> u64 {
+    // Gregorian 400-year cycles have exactly 146097 days.
+    let cycles = day / 146_097;
+    let mut year = 1970 + cycles * 400;
+    let mut remaining = day % 146_097;
+    loop {
+        let length = if leap_year(year) { 366 } else { 365 };
+        if remaining < length { break; }
+        remaining -= length;
+        year += 1;
+    }
+    let january = day - remaining;
+    let leap = if leap_year(year) { 1 } else { 0 };
+    let march31 = january + 89 + leap;
+    let october31 = january + 303 + leap;
+    let last_sunday = |d: u64| d - (d + 4) % 7;
+    let summer = day >= last_sunday(march31) && day < last_sunday(october31);
+    day * DAY_SECS + (if summer { 18 } else { 19 }) * 3_600
+}
+
 fn next_sunday_draw(now: u64) -> StdResult<u64> {
-    let phase = now % DRAW_INTERVAL_SECS;
-    let until = (SUNDAY_DRAW_PHASE_SECS + DRAW_INTERVAL_SECS - phase) % DRAW_INTERVAL_SECS;
-    now.checked_add(if until == 0 { DRAW_INTERVAL_SECS } else { until })
-        .ok_or_else(|| StdError::generic_err("Draw timestamp overflow."))
+    // CosmWasm timestamps are nanosecond u64 values; bound arithmetic explicitly.
+    if now > u64::MAX / 1_000_000_000 - DRAW_INTERVAL_SECS {
+        return Err(StdError::generic_err("Draw timestamp overflow."));
+    }
+    let day = now / DAY_SECS;
+    let sunday = day + (7 - (day + 4) % 7) % 7;
+    let candidate = sunday_evening_draw(sunday);
+    Ok(if candidate > now { candidate } else { sunday_evening_draw(sunday + 7) })
+}
+
+fn is_scheduled_draw(timestamp: u64) -> bool {
+    let day = timestamp / DAY_SECS;
+    timestamp <= u64::MAX / 1_000_000_000
+        && (day + 4) % 7 == 0 && timestamp == sunday_evening_draw(day)
 }
 
 fn sunday_mint_closed(now: u64) -> bool {
-    let phase = now % DRAW_INTERVAL_SECS;
-    phase >= SUNDAY_DRAW_PHASE_SECS - MINT_CLOSE_BEFORE_SECS
-        && phase < SUNDAY_DRAW_PHASE_SECS + MINT_CLOSE_AFTER_SECS
+    let day = now / DAY_SECS;
+    if (day + 4) % 7 != 0 { return false; }
+    let draw = sunday_evening_draw(day);
+    now >= draw - MINT_CLOSE_BEFORE_SECS && now < draw + MINT_CLOSE_AFTER_SECS
 }
 
 fn ensure_entries_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()> {
     if pending || now >= next_draw_at || sunday_mint_closed(now) {
-        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 18:00 to Monday 00:00 UTC+3, or while a draw is unresolved."));
+        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 18:00 to Monday 00:00 Central European local time, or while a draw is unresolved."));
     }
     Ok(())
 }
@@ -880,13 +917,12 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
         return Err(StdError::generic_err("The weekly draw is not yet due."));
     }
     let scheduled = config.next_draw_at;
-    if scheduled % DRAW_INTERVAL_SECS != SUNDAY_DRAW_PHASE_SECS {
+    if !is_scheduled_draw(scheduled) {
         return Err(StdError::generic_err("Invalid weekly draw schedule."));
     }
     let week = config.current_week.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Draw week overflow."))?;
-    config.next_draw_at = scheduled.checked_add(DRAW_INTERVAL_SECS)
-        .ok_or_else(|| StdError::generic_err("Draw timestamp overflow."))?;
+    config.next_draw_at = next_sunday_draw(scheduled)?;
     if config.active_nft_count == 0 {
         // No eligible NFT; do not pay or consume any reserved rewards.
         config.current_week = week;
@@ -1199,7 +1235,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
     if msg.new_next_draw_at.is_some() {
         return Err(StdError::generic_err("The fixed Sunday draw schedule cannot be overridden."));
     }
-    if config.next_draw_at % DRAW_INTERVAL_SECS != SUNDAY_DRAW_PHASE_SECS {
+    if !is_scheduled_draw(config.next_draw_at) {
         if config.active_nft_count != 0
             || !config.total_staked_uluna.is_zero()
             || !config.pending_unstake_uluna.is_zero()
@@ -1815,23 +1851,40 @@ mod fixed_sunday_schedule_tests {
     use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
     use cosmwasm_std::{coins, Timestamp};
 
-    const DRAW: u64 = 1_800_000_000 / DRAW_INTERVAL_SECS * DRAW_INTERVAL_SECS + SUNDAY_DRAW_PHASE_SECS;
+    const DRAW: u64 = 1799002800;
+
+    #[test]
+    fn european_dst_boundaries() {
+        let spring_before = 1805655600u64;
+        let spring_after = 1806256800u64;
+        let autumn_before = 1824400800u64;
+        let autumn_after = 1825009200u64;
+        assert_eq!(next_sunday_draw(spring_before).unwrap(), spring_after);
+        assert_eq!(next_sunday_draw(autumn_before).unwrap(), autumn_after);
+        assert_eq!(spring_after - spring_before, 167 * 3600);
+        assert_eq!(autumn_after - autumn_before, 169 * 3600);
+        for draw in [spring_before, spring_after, autumn_before, autumn_after] {
+            assert!(is_scheduled_draw(draw));
+            assert!(sunday_mint_closed(draw - 7200));
+            assert!(!sunday_mint_closed(draw + 14400));
+        }
+    }
 
     #[test]
     fn calendar_boundaries_repeat_without_drift() {
         for i in 0..52 {
-            let draw = DRAW + i * DRAW_INTERVAL_SECS;
+            let draw = sunday_evening_draw(DRAW / DAY_SECS + i * 7);
             assert_eq!(next_sunday_draw(draw - 1).unwrap(), draw);
-            assert_eq!(next_sunday_draw(draw).unwrap(), draw + DRAW_INTERVAL_SECS);
+            assert_eq!(next_sunday_draw(draw).unwrap(), sunday_evening_draw(draw / DAY_SECS + 7));
             assert!(ensure_entries_open(draw - 7201, draw, false).is_ok());
             assert!(ensure_entries_open(draw - 7200, draw, false).is_err());
-            assert!(ensure_entries_open(draw + 14399, draw + DRAW_INTERVAL_SECS, false).is_err());
-            assert!(ensure_entries_open(draw + 14400, draw + DRAW_INTERVAL_SECS, false).is_ok());
-            assert!(ensure_entries_open(draw + 14400, draw + DRAW_INTERVAL_SECS, true).is_err());
+            assert!(ensure_entries_open(draw + 14399, next_sunday_draw(draw).unwrap(), false).is_err());
+            assert!(ensure_entries_open(draw + 14400, next_sunday_draw(draw).unwrap(), false).is_ok());
+            assert!(ensure_entries_open(draw + 14400, next_sunday_draw(draw).unwrap(), true).is_err());
             assert!(ensure_entries_open(draw + 14400, draw, false).is_err());
             assert!(ensure_burn_open(draw - 1, draw, false).is_ok());
             assert!(ensure_burn_open(draw, draw, false).is_err());
-            assert!(ensure_burn_open(draw + 1, draw + DRAW_INTERVAL_SECS, true).is_err());
+            assert!(ensure_burn_open(draw + 1, next_sunday_draw(draw).unwrap(), true).is_err());
         }
     }
 
@@ -1854,7 +1907,7 @@ mod fixed_sunday_schedule_tests {
         assert!(execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), ExecuteMsg::StartDraw {}).is_err());
         env.block.time = Timestamp::from_seconds(DRAW);
         execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), ExecuteMsg::StartDraw {}).unwrap();
-        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().next_draw_at, DRAW + DRAW_INTERVAL_SECS);
+        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().next_draw_at, next_sunday_draw(DRAW).unwrap());
         assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).is_err());
         env.block.time = Timestamp::from_seconds(DRAW + 14400);
         execute(deps.as_mut(), env, mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).unwrap();
