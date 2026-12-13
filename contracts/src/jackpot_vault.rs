@@ -54,6 +54,10 @@ struct ReservedDraw {
     last_token_id: Option<u64>,
 }
 const ACCOUNTED: Item<Uint128> = Item::new("accounted_amp");
+const STORAGE_LAYOUT: Item<u32> = Item::new("vault_storage_layout");
+const LAYOUT_VERSION: u32 = 1;
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct MigrateMsg {}
 const RESERVED: Item<ReservedDraw> = Item::new("reserved_draw");
 const LAST_DRAW: Item<u64> = Item::new("last_settled_draw");
 const MAX_PAYMENTS: usize = 25;
@@ -165,6 +169,7 @@ pub fn instantiate(deps: DepsMut, env: Env, info: MessageInfo, msg: InstantiateM
     // Confirm the configured token supports the CW20 balance query.
     token_balance(deps.as_ref(), &env, &cfg)?;
     CONFIG.save(deps.storage, &cfg)?;
+    STORAGE_LAYOUT.save(deps.storage, &LAYOUT_VERSION)?;
     ACCOUNTED.save(deps.storage, &Uint128::zero())?;
     LAST_DRAW.save(deps.storage, &0)?;
     cw2::set_contract_version(deps.storage, "crates.io:hunter-pass-jackpot-dev", env!("CARGO_PKG_VERSION"))?;
@@ -348,6 +353,25 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
     }
 }
 
+/// Compatible code upgrades keep the original token, fee wallet and all balances.
+#[entry_point]
+pub fn migrate(deps: DepsMut, env: Env, _msg: MigrateMsg) -> StdResult<Response> {
+    ensure_test(&env)?;
+    if STORAGE_LAYOUT.may_load(deps.storage)? != Some(LAYOUT_VERSION) {
+        return Err(StdError::generic_err("Unknown vault layout; independently reviewed migration required."));
+    }
+    if RESERVED.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Finish pending draw before migration."));
+    }
+    let cfg = CONFIG.load(deps.storage)?;
+    if cfg.protocol_fee_bps != PROTOCOL_FEE_BPS || cfg.protocol_fee_recipient.as_str() != PROTOCOL_FEE_RECIPIENT {
+        return Err(StdError::generic_err("Unexpected fixed fee configuration."));
+    }
+    available_balance(deps.as_ref(), &env, &cfg)?;
+    cw2::set_contract_version(deps.storage, "crates.io:hunter-pass-jackpot-dev", env!("CARGO_PKG_VERSION"))?;
+    Ok(Response::new().add_attribute("action", "compatible_vault_migration"))
+}
+
 #[entry_point]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     let cfg = CONFIG.load(deps.storage)?;
@@ -413,6 +437,7 @@ mod tests {
         assert_eq!(q.reserved_amp_luna, Uint128::new(99));
         assert_eq!(q.available_amp_luna, Uint128::new(1));
         assert_eq!(q.unallocated_amp_luna, Uint128::new(50));
+        assert!(migrate(deps.as_mut(), env.clone(), MigrateMsg {}).is_err());
         let pay = |id| ExecuteMsg::PayBatch { week: 1, winners: vec![WinnerPayment { token_id:id, recipient:"alice".into() }] };
         assert!(execute(deps.as_mut(), env.clone(), mock_info("keeper", &[]), pay(1)).is_err());
         let p = execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), pay(1)).unwrap();
@@ -430,8 +455,10 @@ mod tests {
         assert_eq!(q.unallocated_amp_luna, Uint128::new(50));
         *due.lock().unwrap() = false;
         execute(deps.as_mut(), env.clone(), mock_info("anyone", &[]), ExecuteMsg::SyncDonations {}).unwrap();
+        migrate(deps.as_mut(), env.clone(), MigrateMsg {}).unwrap();
         let q: JackpotBalanceResponse = from_json(query(deps.as_ref(), env, QueryMsg::JackpotBalance {}).unwrap()).unwrap();
         assert_eq!(q.available_amp_luna, Uint128::new(51));
+        assert_eq!(LAST_DRAW.load(deps.as_ref().storage).unwrap(), 1);
     }
 
     #[test]
