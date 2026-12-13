@@ -3,7 +3,7 @@
 //! Never send production assets.
 //! The real Eris adapter and audited draw settlement are intentionally absent.
 use cosmwasm_std::{
-    entry_point, to_json_binary, Addr, Binary, Deps, DepsMut, Env, MessageInfo,
+    entry_point, from_json, to_json_binary, Addr, Binary, Deps, DepsMut, Env, MessageInfo,
     Response, StdError, StdResult, Uint128, WasmMsg,
 };
 use cw_storage_plus::Item;
@@ -36,6 +36,13 @@ pub struct Cw20ReceiveMsg {
 #[serde(rename_all = "snake_case")]
 pub enum ExecuteMsg {
     Receive(Cw20ReceiveMsg),
+}
+/// Explicit CW20 Send hook for irrevocable, fee-free ampLUNA donations.
+/// Empty hook remains reserved for the principal's converted staking rewards.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveHook {
+    DonateJackpot {},
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -137,16 +144,33 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             if info.sender != cfg.amp_luna_token {
                 return Err(StdError::generic_err("Unexpected CW20 contract."));
             }
-            if deps.api.addr_validate(&receive.sender)? != cfg.principal_contract {
-                return Err(StdError::generic_err("Only configured principal contract may send reward hooks."));
+            let donor = deps.api.addr_validate(&receive.sender)?;
+            if donor == env.contract.address || receive.amount.is_zero() {
+                return Err(StdError::generic_err("Invalid deposit."));
             }
-            if receive.amount.is_zero() || !receive.msg.is_empty() {
-                return Err(StdError::generic_err("Invalid reward deposit."));
-            }
-            // Actual balance, not a caller-supplied or estimated jackpot.
             let balance = token_balance(deps.as_ref(), &env, &cfg)?;
             if balance < receive.amount {
                 return Err(StdError::generic_err("Token balance below reported deposit."));
+            }
+            if !receive.msg.is_empty() {
+                match from_json::<ReceiveHook>(&receive.msg)? {
+                    ReceiveHook::DonateJackpot {} => {
+                        // The principal must not bypass its mandatory fee by
+                        // designating converted staking rewards as donations.
+                        if donor == cfg.principal_contract {
+                            return Err(StdError::generic_err("Principal must use the reward hook."));
+                        }
+                        return Ok(Response::new()
+                            .add_attribute("action", "donate_jackpot")
+                            .add_attribute("donor", donor.as_str())
+                            .add_attribute("donated_amp", receive.amount.to_string())
+                            .add_attribute("protocol_fee_amp", "0")
+                            .add_attribute("actual_token_balance", balance.to_string()));
+                    }
+                }
+            }
+            if donor != cfg.principal_contract {
+                return Err(StdError::generic_err("Only configured principal contract may send reward hooks."));
             }
             // A verified CW20 Send from the principal contract denotes newly
             // converted staking rewards. Charge only this incoming amount.
@@ -253,6 +277,18 @@ mod tests {
         let result: JackpotBalanceResponse = from_json(query(deps.as_ref(), env, QueryMsg::JackpotBalance {}).unwrap()).unwrap();
         assert_eq!(result.amp_luna_balance, Uint128::new(250_000_000));
         assert!(!result.settlement_enabled);
+        let mut donation_env = mock_env();
+        donation_env.block.chain_id = "hunter-pass-local".into();
+        let donate = |sender: &str, amount: u128| ExecuteMsg::Receive(Cw20ReceiveMsg {
+            sender: sender.into(), amount: Uint128::new(amount),
+            msg: to_json_binary(&ReceiveHook::DonateJackpot {}).unwrap(),
+        });
+        assert!(execute(deps.as_mut(), donation_env.clone(), mock_info("bot", &[]), donate("alice", 100)).is_err());
+        assert!(execute(deps.as_mut(), donation_env.clone(), mock_info("amplunatest", &[]), donate("principal", 100)).is_err());
+        assert!(execute(deps.as_mut(), donation_env.clone(), mock_info("amplunatest", &[]), donate("alice", 0)).is_err());
+        let donation = execute(deps.as_mut(), donation_env, mock_info("amplunatest", &[]), donate("alice", 100)).unwrap();
+        assert!(donation.messages.is_empty());
+        assert!(donation.attributes.iter().any(|a| a.key == "protocol_fee_amp" && a.value == "0"));
         let cfg: VaultConfig = from_json(query(deps.as_ref(), {
             let mut e = mock_env();
             e.block.chain_id = "hunter-pass-local".into();
