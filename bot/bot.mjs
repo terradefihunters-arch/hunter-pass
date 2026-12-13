@@ -1,6 +1,7 @@
 import { DirectSecp256k1HdWallet } from '@cosmjs/proto-signing';
 import { SigningCosmWasmClient } from '@cosmjs/cosmwasm-stargate';
 import { GasPrice } from '@cosmjs/stargate';
+import { stringToPath } from '@cosmjs/crypto';
 
 const { RPC_URL, CONTRACT_ADDRESS, BOT_MNEMONIC, CHAIN_ID, GAS_PRICE } = process.env;
 if (![RPC_URL, CONTRACT_ADDRESS, BOT_MNEMONIC, CHAIN_ID, GAS_PRICE].every(Boolean)) {
@@ -12,13 +13,15 @@ const AUDITED_RELEASE = false;
 if (CHAIN_ID !== 'phoenix-1' || !AUDITED_RELEASE) {
   throw new Error('Phoenix-1 keeper: production transactions disabled until audited release');
 }
-const wallet = await DirectSecp256k1HdWallet.fromMnemonic(BOT_MNEMONIC, { prefix: 'terra' });
+const wallet = await DirectSecp256k1HdWallet.fromMnemonic(BOT_MNEMONIC, { prefix: 'terra', hdPaths: [stringToPath("m/44'/330'/0'/0/0")] });
 const [account] = await wallet.getAccounts();
 const client = await SigningCosmWasmClient.connectWithSigner(RPC_URL, wallet, {
   gasPrice: GasPrice.fromString(GAS_PRICE)
 });
 if (await client.getChainId() !== CHAIN_ID) throw new Error('Wrong chain');
 const query = msg => client.queryContractSmart(CONTRACT_ADDRESS, msg);
+const mode = process.env.KEEPER_MODE || 'daily';
+if (!['daily','draw'].includes(mode)) throw new Error('Invalid keeper mode');
 const send = async msg => {
   const result = await client.execute(account.address, CONTRACT_ADDRESS, msg, 'auto');
   console.log(Object.keys(msg)[0], result.transactionHash);
@@ -84,9 +87,22 @@ async function unstake() {
   // If nothing is eligible, this call may be a paid no-op.
   await send({ process_due_unstakes: { limit: 50 } });
 }
+async function syncDonations() {
+  const status = await query({ get_draw_status: {} });
+  const now = Date.parse((await client.getBlock()).header.time) / 1000;
+  if (status.pending_draw || now >= Number(status.next_draw_at)) return;
+  const vault = await query({ get_jackpot_vault: {} });
+  if (!vault) return;
+  const vc = await client.queryContractSmart(vault, {config:{}});
+  if (vc.principal_contract !== CONTRACT_ADDRESS || vc.amp_luna_token !== 'terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct' || vc.protocol_fee_bps !== 1000 || vc.protocol_fee_recipient !== 'terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y') throw new Error('Vault identity mismatch');
+  const balance = await client.queryContractSmart(vault,{jackpot_balance:{}});
+  if (BigInt(balance.unallocated_amp_luna) === 0n) return;
+  const result = await client.execute(account.address,vault,{sync_donations:{}},'auto');
+  console.log('sync_donations',result.transactionHash);
+}
 let failed = false;
 try {
-  for (const task of [unstake, draw, harvest, convert]) {
+  for (const task of (mode === 'draw' ? [draw] : [unstake, draw, harvest, convert, syncDonations])) {
     try { await task(); } catch (error) {
       console.error(task.name, 'failed; retry next run');
       failed = true;
