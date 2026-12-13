@@ -2697,3 +2697,52 @@ mod automatic_number_payout_tests {
         assert!(execute(deps.as_mut(), env, keeper, ExecuteMsg::ProcessPayouts {}).is_err());
     }
 }
+
+#[cfg(test)]
+mod compatible_upgrade_tests {
+    use super::*;
+    use cosmwasm_std::{coins, from_json, Timestamp};
+    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
+
+    #[test]
+    fn compatible_upgrade_keeps_positions_and_indexed_exits() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(1798999200 - 7201);
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: "validator".into(), denom: None, nft_name: None,
+            nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
+            exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let numbers = [1,2,3,4,5,6];
+        for _ in 0..3 {
+            execute(deps.as_mut(), env.clone(), mock_info("alice", &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+                ExecuteMsg::MintPass { numbers }).unwrap();
+        }
+        execute(deps.as_mut(), env.clone(), mock_info("alice", &[]), ExecuteMsg::BurnPass { token_id:1 }).unwrap();
+        execute(deps.as_mut(), env.clone(), mock_info("alice", &[]), ExecuteMsg::BurnPass { token_id:2 }).unwrap();
+        // Unit tests must emulate execution of pending staking replies; no
+        // staking submessage is executed by the mock environment itself.
+        STAKE_MUTATION.remove(deps.as_mut().storage);
+        REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(123)).unwrap();
+        let before = CONFIG.load(deps.as_ref().storage).unwrap();
+        let msg = MigrateMsg {new_entry_deposit_uluna:None,new_exit_return_uluna:None,
+            new_extra_stake_secs:None,new_unbonding_secs:None,new_validator:None,new_next_draw_at:None};
+        migrate(deps.as_mut(),env.clone(),msg.clone()).unwrap();
+        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap(),before);
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(),Uint128::new(123));
+        assert_eq!(PASS_METADATA.load(deps.as_ref().storage,3).unwrap().numbers,numbers);
+        let first:UserRedemptionsResponse=from_json(query(deps.as_ref(),env.clone(),
+            QueryMsg::GetUserRedemptionsPage {owner:"alice".into(),start_after:None,limit:Some(1)}).unwrap()).unwrap();
+        assert_eq!(first.redemptions[0].entry.as_ref().unwrap().token_id,1);
+        assert_eq!(first.next_cursor,Some(1));
+        let second:UserRedemptionsResponse=from_json(query(deps.as_ref(),env.clone(),
+            QueryMsg::GetUserRedemptionsPage {owner:"alice".into(),start_after:first.next_cursor,limit:Some(1)}).unwrap()).unwrap();
+        assert_eq!(second.redemptions[0].entry.as_ref().unwrap().token_id,2);
+        assert_eq!(second.next_cursor,None);
+        let mut changed=msg.clone();changed.new_exit_return_uluna=Some(Uint128::new(1));
+        assert!(migrate(deps.as_mut(),env.clone(),changed).is_err());
+        STORAGE_LAYOUT.remove(deps.as_mut().storage);
+        assert!(migrate(deps.as_mut(),env,msg).is_err());
+    }
+}
