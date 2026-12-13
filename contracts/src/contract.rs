@@ -399,7 +399,7 @@ struct ErisConversion {
     minted: Option<Uint128>,
 }
 const ERIS_CONVERSION: Item<ErisConversion> = Item::new("eris_conversion_v1");
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "snake_case")]
 enum ErisQuery { Config {} }
 #[derive(Serialize, Deserialize)]
