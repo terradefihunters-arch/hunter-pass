@@ -17,13 +17,13 @@ export function microAmount(value){
 function tokenId(id){requireValue(typeof id==="string"&&/^[1-9]\d{0,15}$/.test(id)&&Number.isSafeInteger(Number(id)),"Invalid NFT id.");return Number(id)}
 function sortedNumbers(numbers){requireValue(Array.isArray(numbers)&&numbers.length===6&&new Set(numbers).size===6&&numbers.every(n=>Number.isInteger(n)&&n>=1&&n<=53),"Choose six different numbers from 1 to 53.");return [...numbers].sort((a,b)=>a-b)}
 export function transactionMessage(kind,input,config){
-  requireValue(config?.chainId===CHAIN&&config.ampToken===AMP&&config.feeRecipient===FEE&&config.principal&&config.vault&&config.principal!==config.vault,"Incorrect deployment configuration.");
+  requireValue(config?.chainId===CHAIN&&config.ampToken===AMP&&config.feeRecipient===FEE&&config.principal,"Incorrect deployment configuration.");
   switch(kind){
     case "mint":return {contract:config.principal,msg:{mint_pass:{numbers:sortedNumbers(input.numbers)}},funds:[{denom:"uluna",amount:"100000000"}]};
     case "burn":return {contract:config.principal,msg:{burn_pass:{token_id:tokenId(input.id)}},funds:[]};
     case "claim":return {contract:config.principal,msg:{claim_redemption:{token_id:tokenId(input.id)}},funds:[]};
     case "stakeDonation":return {contract:config.principal,msg:{donate_and_stake:{}},funds:[{denom:"uluna",amount:microAmount(input.amount)}]};
-    case "jackpotDonation":return {contract:AMP,msg:{send:{contract:config.vault,amount:microAmount(input.amount),msg:"eyJkb25hdGVfamFja3BvdCI6e319"}},funds:[]};
+    case "jackpotDonation":return {contract:AMP,msg:{send:{contract:config.principal,amount:microAmount(input.amount),msg:"eyJkb25hdGVfamFja3BvdCI6e319"}},funds:[]};
     default:throw Error("Unsupported transaction.");
   }
 }
@@ -39,7 +39,7 @@ export function makeTransactions({config,reader,keplr,connectSigner,gasPrice,rpc
       requireValue(reader.configured()&&keplr&&typeof confirmAction==="function","Wallet or verified deployment missing.");
       requireValue(typeof rpc==="string"&&rpc.startsWith("https://")&&typeof gasPrice==="string"&&/^\d+(\.\d+)?uluna$/.test(gasPrice),"Invalid RPC or gas configuration.");
       const tx=transactionMessage(kind,input,config);
-      await reader.publicData(); // verifies Phoenix-1, paired vault, ampLUNA, fixed fee and terms
+      await reader.publicData(); // verifies Phoenix-1, single contract, ampLUNA, fixed fee and terms
       requireValue(await confirmAction(kind,tx),"Transaction cancelled.");
       await keplr.enable(CHAIN);
       const signer=await keplr.getOfflineSignerAuto(CHAIN);
