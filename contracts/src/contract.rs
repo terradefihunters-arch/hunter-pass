@@ -1448,6 +1448,91 @@ mod added_security_tests {
 
 
     #[test]
+    fn regularly_processed_batches_target_25_to_28_day_exit() {
+        use cosmwasm_std::{coins, Timestamp};
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        let origin = 1_700_000_000u64;
+        env.block.time = Timestamp::from_seconds(origin);
+        init(deps.as_mut(), env.clone());
+
+        execute(deps.as_mut(), env.clone(),
+            mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+            ExecuteMsg::MintPass {}).unwrap();
+        execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
+            ExecuteMsg::BurnPass { token_id: 1 }).unwrap();
+
+        // The first Pass can undelegate on day 4 and mature on day 25.
+        env.block.time = Timestamp::from_seconds(origin + 4 * 86_400);
+        let first = execute(deps.as_mut(), env.clone(), mock_info("bot", &[]),
+            ExecuteMsg::ProcessDueUnstakes { limit: None }).unwrap();
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(REDEMPTIONS.load(deps.as_ref().storage, 1).unwrap().unlocks_at,
+            origin + 25 * 86_400);
+
+        execute(deps.as_mut(), env.clone(),
+            mock_info(USER_B, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+            ExecuteMsg::MintPass {}).unwrap();
+        execute(deps.as_mut(), env.clone(), mock_info(USER_B, &[]),
+            ExecuteMsg::BurnPass { token_id: 2 }).unwrap();
+
+        // Even if a due exit is manually requested, a new chain batch
+        // cannot start less than three days after the preceding one.
+        env.block.time = Timestamp::from_seconds(origin + 8 * 86_400);
+        let early = execute(deps.as_mut(), env.clone(), mock_info("bot", &[]),
+            ExecuteMsg::ProcessDueUnstakes { limit: None }).unwrap();
+        assert_eq!(early.messages.len(), 1);
+        assert_eq!(REDEMPTIONS.load(deps.as_ref().storage, 2).unwrap().unlocks_at,
+            origin + 29 * 86_400);
+
+        // No same-day second batch despite another 900-LUNA exit.
+        let empty = execute(deps.as_mut(), env, mock_info("bot", &[]),
+            ExecuteMsg::ProcessDueUnstakes { limit: None }).unwrap();
+        assert_eq!(empty.messages.len(), 0);
+    }
+
+    #[test]
+    fn verified_reward_prize_never_sends_unbonded_principal() {
+        use cosmwasm_std::coins;
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        init(deps.as_mut(), env.clone());
+
+        execute(deps.as_mut(), env.clone(),
+            mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+            ExecuteMsg::MintPass {}).unwrap();
+        let mut config = CONFIG.load(deps.as_ref().storage).unwrap();
+        config.active_nft_count = 1;
+        CONFIG.save(deps.as_mut().storage, &config).unwrap();
+
+        // 900 LUNA has matured in the same bank, but verified reward is 35.
+        REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(35_000_000)).unwrap();
+        deps.querier.update_balance(env.contract.address.to_string(),
+            coins(935_000_000, "uluna"));
+        PENDING_DRAW.save(deps.as_mut().storage, &PendingDraw {
+            week: 1, target_round: 123,
+            started_at: env.block.time.seconds(),
+            balance_before_withdraw_uluna: Uint128::zero(),
+            withdrawn_staking_rewards_uluna: Some(Uint128::new(35_000_000)),
+            prize_uluna: Some(Uint128::new(35_000_000)),
+        }).unwrap();
+        let signature = hex::decode(
+            "b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92"
+        ).unwrap();
+        let result = execute(deps.as_mut(), env, mock_info("bot", &[]),
+            ExecuteMsg::ResolveDraw { signature: Binary::from(signature) }).unwrap();
+        assert_eq!(result.messages.len(), 1);
+        match &result.messages[0].msg {
+            CosmosMsg::Bank(BankMsg::Send { to_address, amount }) => {
+                assert_eq!(to_address, USER_A);
+                assert_eq!(amount[0].amount, Uint128::new(35_000_000));
+            }
+            _ => panic!("Only recorded rewards must be sent."),
+        }
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::zero());
+    }
+
+    #[test]
     fn delayed_bot_starts_real_21_day_unbonding_at_execution() {
         use cosmwasm_std::{Timestamp, coins};
         let mut deps = mock_dependencies();
