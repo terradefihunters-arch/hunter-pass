@@ -162,6 +162,7 @@ pub struct InstantiateMsg {
 #[serde(rename_all = "snake_case")]
 pub enum ExecuteMsg {
     MintPass {},
+    DonateAndStake {},
     BurnPass { token_id: u64 },
 
     TransferNft { recipient: String, token_id: String },
@@ -358,6 +359,7 @@ pub fn execute(
 ) -> StdResult<Response> {
     match msg {
         ExecuteMsg::MintPass {} => execute_mint_pass(deps, env, info),
+        ExecuteMsg::DonateAndStake {} => execute_donate_and_stake(deps, env, info),
         ExecuteMsg::BurnPass { token_id } => execute_burn_pass(deps, env, info, token_id),
 
         ExecuteMsg::TransferNft { recipient, token_id } => execute_cw721_action(
@@ -488,6 +490,28 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResul
         .add_attribute("owner", sender)
         .add_attribute("token_id", token_id.to_string())
         .add_attribute("staked_uluna", deposit_amount.to_string()))
+}
+
+/// Irrevocable donation: no NFT, no redemption, only staking yield enters rewards.
+fn execute_donate_and_stake(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
+    let mut config = CONFIG.load(deps.storage)?;
+    if info.funds.len() != 1 || info.funds[0].denom != config.denom || info.funds[0].amount.is_zero() {
+        return Err(StdError::generic_err("Donate a positive amount of the staking denomination."));
+    }
+    let amount = info.funds[0].amount;
+    config.total_staked_uluna = config.total_staked_uluna.checked_add(amount)
+        .map_err(|_| StdError::generic_err("Staked principal overflow."))?;
+    config.permanent_pool_uluna = config.permanent_pool_uluna.checked_add(amount)
+        .map_err(|_| StdError::generic_err("Permanent principal overflow."))?;
+    CONFIG.save(deps.storage, &config)?;
+    let delegate = CosmosMsg::Staking(StakingMsg::Delegate {
+        validator: config.validator.clone(),
+        amount: Coin { denom: config.denom.clone(), amount },
+    });
+    let response = start_reward_flow(deps, &env, &config, Some((delegate, amount)), None)?;
+    Ok(response.add_attribute("action", "donate_and_stake")
+        .add_attribute("donor", info.sender.to_string())
+        .add_attribute("donated_uluna", amount.to_string()))
 }
 
 /// 2. BURN PASS: NFT yakilir, havuz payi kalici olarak birakilir, iade tutari 28 gunluk cikis kuyruguna alinir
@@ -1270,6 +1294,35 @@ mod tests {
     const VALIDATOR_1: &str = "terravaloper1hunterpassvalidator111111111111";
     const VALIDATOR_2: &str = "terravaloper1hunterpassvalidator222222222222";
     const USER_1: &str = "terra1hunterpassuser111111111111111111111";
+
+    #[test]
+    fn donation_is_permanent_principal_not_reward_or_pass() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: VALIDATOR_1.to_string(), denom: None,
+            nft_name: None, nft_symbol: None, base_token_uri: None,
+            entry_deposit_uluna: None, exit_return_uluna: None,
+            extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let amount = 50_000_000_000u128;
+        deps.querier.update_balance(env.contract.address.to_string(), coins(amount, "uluna"));
+        let response = execute(deps.as_mut(), env.clone(), mock_info(USER_1, &coins(amount, "uluna")), ExecuteMsg::DonateAndStake {}).unwrap();
+        assert_eq!(response.messages.len(), 1);
+        match &response.messages[0].msg {
+            CosmosMsg::Staking(StakingMsg::Delegate { amount: coin, .. }) => assert_eq!(coin.amount, Uint128::new(amount)),
+            _ => panic!("Expected donation delegation"),
+        }
+        let cfg = CONFIG.load(deps.as_ref().storage).unwrap();
+        assert_eq!(cfg.permanent_pool_uluna, Uint128::new(amount));
+        assert_eq!(cfg.total_staked_uluna, Uint128::new(amount));
+        assert_eq!(cfg.active_nft_count, 0);
+        assert_eq!(cfg.next_token_id, 1);
+        assert_eq!(cfg.pending_unstake_uluna, Uint128::zero());
+        assert_eq!(REWARD_POOL.may_load(deps.as_ref().storage).unwrap().unwrap_or_default(), Uint128::zero());
+        assert!(execute(deps.as_mut(), env.clone(), mock_info(USER_1, &[]), ExecuteMsg::DonateAndStake {}).is_err());
+        assert!(execute(deps.as_mut(), env, mock_info(USER_1, &[]), ExecuteMsg::ClaimRedemption { token_id: 1 }).is_err());
+    }
 
     #[test]
     fn test_full_mint_burn_7d_unstake_28d_claim_lifecycle() {
