@@ -20,6 +20,10 @@ incremental = false
 overflow-checks = true
 strip = true
 
+[features]
+default = []
+jackpot-vault = []
+
 [dependencies]
 cosmwasm-std = { version = "1.5.4", features = ["staking"] }
 cw-storage-plus = "1.2.0"
