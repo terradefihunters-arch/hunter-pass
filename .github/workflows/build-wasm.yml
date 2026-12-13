@@ -102,3 +102,22 @@ jobs:
           name: hunter-pass-wasm
           path: contracts/artifacts/hunter_pass.wasm
           if-no-files-found: error
+
+      - name: Package separate jackpot WASM and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-dev
+          cp contracts/artifacts/hunter_pass.wasm release-dev/hunter_pass_principal.wasm
+          cp contracts/target-vault/wasm32-unknown-unknown/release/hunter_pass.wasm release-dev/hunter_pass_jackpot.wasm
+          cd release-dev
+          sha256sum hunter_pass_principal.wasm hunter_pass_jackpot.wasm > SHA256SUMS
+          printf '%s\n' "DEVELOPMENT ONLY — mainnet disabled; jackpot artifact is not optimizer-processed." > README.txt
+          cat SHA256SUMS
+
+      - name: Upload both development contracts
+        uses: actions/upload-artifact@v7
+        with:
+          name: hunter-pass-two-contracts-development
+          path: release-dev/
+          if-no-files-found: error
