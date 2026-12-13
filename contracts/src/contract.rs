@@ -8,7 +8,7 @@ use cw_storage_plus::{Item, Map};
 use cw721::{Cw721Execute, Expiration};
 use cw721_base::{
     Cw721Contract as Cw721ContractBase, ExecuteMsg as Cw721BaseExecuteMsg,
-    Extension as Cw721Extension, QueryMsg as Cw721BaseQueryMsg,
+    QueryMsg as Cw721BaseQueryMsg,
 };
 use drand_verify::{derive_randomness, G2PubkeyRfc, Pubkey};
 use serde::{Deserialize, Serialize};
@@ -229,7 +229,7 @@ pub struct InstantiateMsg {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecuteMsg {
-    MintPass {},
+    MintPass { numbers: [u8; 6] },
     DonateAndStake {},
     BurnPass { token_id: u64 },
 
@@ -284,6 +284,8 @@ pub enum QueryMsg {
     Minter {},
 
     GetConfig {},
+    GetPassMetadata { token_id: u64 },
+    GetNftCounts {},
     AllActiveTokens { start_after: Option<u64>, limit: Option<u32> },
     GetRedemption { token_id: u64 },
     GetUserRedemptions { owner: String },
@@ -331,7 +333,47 @@ pub const LAST_UNSTAKE_BATCH_AT: Item<u64> = Item::new("last_unstake_batch_at_v2
 pub const ACTIVE_BY_INDEX: Map<u64, u64> = Map::new("active_by_index_v2");
 pub const INDEX_BY_ACTIVE: Map<u64, u64> = Map::new("index_by_active_v2");
 
+// Mint-only on-chain metadata. Archive survives burn and redemption.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PassMetadata {
+    pub name: String,
+    pub description: String,
+    pub image: String,
+    pub numbers: [u8; 6],
+    pub attributes: Vec<NumberTrait>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct NumberTrait {
+    pub trait_type: String,
+    pub value: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PassMetadataResponse {
+    pub token_id: u64,
+    pub metadata: PassMetadata,
+    pub active: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct NftCountsResponse {
+    pub total_minted: u64,
+    pub total_burned: u64,
+    pub active: u64,
+}
+
+const PASS_METADATA: Map<u64, PassMetadata> = Map::new("immutable_pass_metadata_v3");
+type Cw721Extension = Option<PassMetadata>;
 type HunterPassNft = Cw721ContractBase<'static, Cw721Extension, Empty, Empty, Empty>;
+
+fn canonical_numbers(mut numbers: [u8; 6]) -> StdResult<[u8; 6]> {
+    numbers.sort_unstable();
+    if numbers[0] == 0 || numbers[5] > 53 || numbers.windows(2).any(|w| w[0] == w[1]) {
+        return Err(StdError::generic_err("Choose six distinct numbers from 1 to 53."));
+    }
+    Ok(numbers)
+}
 fn nft_contract() -> HunterPassNft {
     Cw721ContractBase::default()
 }
@@ -426,7 +468,7 @@ pub fn execute(
     msg: ExecuteMsg,
 ) -> StdResult<Response> {
     match msg {
-        ExecuteMsg::MintPass {} => execute_mint_pass(deps, env, info),
+        ExecuteMsg::MintPass { numbers } => execute_mint_pass(deps, env, info, numbers),
         ExecuteMsg::DonateAndStake {} => execute_donate_and_stake(deps, env, info),
         ExecuteMsg::BurnPass { token_id } => execute_burn_pass(deps, env, info, token_id),
 
@@ -463,8 +505,16 @@ pub fn execute(
 
         ExecuteMsg::ProcessDueUnstakes { limit } => execute_process_due_unstakes(deps, env, limit),
         ExecuteMsg::ClaimRedemption { token_id } => execute_claim_redemption(deps, env, info, token_id),
-        ExecuteMsg::StartDraw {} => execute_start_draw(deps, env),
-        ExecuteMsg::ResolveDraw { signature } => execute_resolve_draw(deps, env, signature),
+        // This legacy branch has a single-ID native-LUNA draw. Never run it
+        // for numbered passes. A separate audited 6/53 + ampLUNA engine is required.
+        ExecuteMsg::StartDraw {} => {
+            if CONFIG.load(deps.storage)?.active_nft_count != 0 {
+                return Err(StdError::generic_err("6/53 draw engine is not implemented in this development contract."));
+            }
+            execute_start_draw(deps, env)
+        },
+        ExecuteMsg::ResolveDraw { signature: _ } =>
+            Err(StdError::generic_err("Legacy payout disabled; 6/53 ampLUNA draw engine required.")),
         ExecuteMsg::UpdateValidator { new_validator, redelegate_uluna } => {
             execute_update_validator(deps, info, new_validator, redelegate_uluna)
         }
@@ -496,7 +546,8 @@ fn execute_cw721_action(
 }
 
 /// 1. MINT PASS: Giris tutarini alir, validatore stake eder, NFT mint eder ve vadesi dolan 7. gun unstake'leri tetikler
-fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
+fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u8; 6]) -> StdResult<Response> {
+    let numbers = canonical_numbers(numbers)?;
     let mut config = CONFIG.load(deps.storage)?;
     ensure_entries_open(env.block.time.seconds(), config.next_draw_at,
         PENDING_DRAW.may_load(deps.storage)?.is_some())?;
@@ -512,6 +563,20 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResul
     }
 
     let token_id = config.next_token_id;
+    let next_id = token_id.checked_add(1).ok_or_else(|| StdError::generic_err("NFT ID overflow."))?;
+    if PASS_METADATA.may_load(deps.storage, token_id)?.is_some() {
+        return Err(StdError::generic_err("NFT identity cannot be reused."));
+    }
+    let metadata = PassMetadata {
+        name: format!("Hunter Pass #{}", token_id),
+        description: "Six immutable numbers, recorded at mint.".to_string(),
+        image: config.base_token_uri.clone(),
+        numbers,
+        attributes: numbers.iter().enumerate().map(|(i, n)| NumberTrait {
+            trait_type: format!("Number {}", i + 1),
+            value: n.to_string(),
+        }).collect(),
+    };
     let sender = info.sender.to_string();
     let deposit_amount = config.entry_deposit_uluna;
 
@@ -521,10 +586,11 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResul
             MessageInfo { sender: env.contract.address.clone(), funds: vec![] },
             token_id.to_string(),
             sender.clone(),
-            Some(config.base_token_uri.clone()),
             None,
+            Some(metadata.clone()),
         )
         .map_err(|err| StdError::generic_err(format!("CW721 mint: {err}")))?;
+    PASS_METADATA.save(deps.storage, token_id, &metadata)?;
     ACTIVE_TOKENS.save(deps.storage, token_id, &())?;
     ACTIVE_BY_INDEX.save(deps.storage, config.active_nft_count, &token_id)?;
     INDEX_BY_ACTIVE.save(deps.storage, token_id, &config.active_nft_count)?;
@@ -534,7 +600,7 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResul
         validator: config.validator.clone(),
     })?;
 
-    config.next_token_id += 1;
+    config.next_token_id = next_id;
     config.active_nft_count += 1;
     config.total_staked_uluna += deposit_amount;
 
@@ -556,6 +622,7 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResul
         .add_attribute("action", "mint_pass")
         .add_attribute("owner", sender)
         .add_attribute("token_id", token_id.to_string())
+        .add_attribute("numbers", numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
         .add_attribute("staked_uluna", deposit_amount.to_string()))
 }
 
@@ -1231,6 +1298,10 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
         }
         config.validator = updated;
     }
+    // Legacy NFTs lack permanent numbers: do not fabricate them during migration.
+    if config.next_token_id > 1 && PASS_METADATA.may_load(deps.storage, 1)?.is_none() {
+        return Err(StdError::generic_err("Legacy NFTs require a separately reviewed migration; numbers cannot be assigned retroactively."));
+    }
     // Never let migration select a different beacon round for an active pool.
     if msg.new_next_draw_at.is_some() {
         return Err(StdError::generic_err("The fixed Sunday draw schedule cannot be overridden."));
@@ -1281,6 +1352,19 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::Minter {} => nft.query(deps, env, Cw721BaseQueryMsg::Minter {}),
 
         QueryMsg::GetConfig {} => to_json_binary(&CONFIG.load(deps.storage)?),
+        QueryMsg::GetPassMetadata { token_id } => to_json_binary(&PassMetadataResponse {
+            token_id,
+            metadata: PASS_METADATA.load(deps.storage, token_id)?,
+            active: ACTIVE_TOKENS.may_load(deps.storage, token_id)?.is_some(),
+        }),
+        QueryMsg::GetNftCounts {} => {
+            let config = CONFIG.load(deps.storage)?;
+            let total_minted = config.next_token_id.checked_sub(1)
+                .ok_or_else(|| StdError::generic_err("Invalid NFT counter."))?;
+            let total_burned = total_minted.checked_sub(config.active_nft_count)
+                .ok_or_else(|| StdError::generic_err("Invalid active NFT counter."))?;
+            to_json_binary(&NftCountsResponse { total_minted, total_burned, active: config.active_nft_count })
+        },
         QueryMsg::AllActiveTokens { start_after, limit } => {
             let max = limit.unwrap_or(100).min(250) as usize;
             let start = start_after.map(cw_storage_plus::Bound::exclusive);
@@ -1438,7 +1522,7 @@ mod tests {
             deps.as_mut(),
             env.clone(),
             mock_info(USER_1, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-            ExecuteMsg::MintPass {},
+            ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] },
         )
         .unwrap();
 
@@ -1555,7 +1639,7 @@ mod added_security_tests {
         execute(
             deps.as_mut(), env.clone(),
             mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-            ExecuteMsg::MintPass {},
+            ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] },
         ).unwrap();
 
         execute(
@@ -1595,7 +1679,7 @@ mod added_security_tests {
 
         execute(deps.as_mut(), env.clone(),
             mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-            ExecuteMsg::MintPass {}).unwrap();
+            ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).unwrap();
         execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
             ExecuteMsg::BurnPass { token_id: 1 }).unwrap();
 
@@ -1609,7 +1693,7 @@ mod added_security_tests {
 
         execute(deps.as_mut(), env.clone(),
             mock_info(USER_B, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-            ExecuteMsg::MintPass {}).unwrap();
+            ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).unwrap();
         execute(deps.as_mut(), env.clone(), mock_info(USER_B, &[]),
             ExecuteMsg::BurnPass { token_id: 2 }).unwrap();
 
@@ -1637,7 +1721,7 @@ mod added_security_tests {
 
         execute(deps.as_mut(), env.clone(),
             mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-            ExecuteMsg::MintPass {}).unwrap();
+            ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).unwrap();
         let mut config = CONFIG.load(deps.as_ref().storage).unwrap();
         config.active_nft_count = 1;
         CONFIG.save(deps.as_mut().storage, &config).unwrap();
@@ -1657,16 +1741,10 @@ mod added_security_tests {
             "b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92"
         ).unwrap();
         let result = execute(deps.as_mut(), env, mock_info("bot", &[]),
-            ExecuteMsg::ResolveDraw { signature: Binary::from(signature) }).unwrap();
-        assert_eq!(result.messages.len(), 1);
-        match &result.messages[0].msg {
-            CosmosMsg::Bank(BankMsg::Send { to_address, amount }) => {
-                assert_eq!(to_address, USER_A);
-                assert_eq!(amount[0].amount, Uint128::new(35_000_000));
-            }
-            _ => panic!("Only recorded rewards must be sent."),
-        }
-        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::zero());
+            ExecuteMsg::ResolveDraw { signature: Binary::from(signature) });
+        assert!(result.is_err());
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(35_000_000));
+        assert!(PENDING_DRAW.may_load(deps.as_ref().storage).unwrap().is_some());
     }
 
     #[test]
@@ -1680,7 +1758,7 @@ mod added_security_tests {
 
         execute(deps.as_mut(), env.clone(),
             mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-            ExecuteMsg::MintPass {}).unwrap();
+            ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).unwrap();
         execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
             ExecuteMsg::BurnPass { token_id: 1 }).unwrap();
 
@@ -1717,7 +1795,7 @@ mod added_security_tests {
         for token_id in 1..=10 {
             execute(deps.as_mut(), env.clone(),
                 mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-                ExecuteMsg::MintPass {}).unwrap();
+                ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).unwrap();
             assert_eq!(ACTIVE_BY_INDEX.load(deps.as_ref().storage, token_id-1).unwrap(), token_id);
         }
         for token_id in 1..=10 {
@@ -1900,7 +1978,7 @@ mod fixed_sunday_schedule_tests {
         }).unwrap();
         let mint_funds = coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna");
         env.block.time = Timestamp::from_seconds(DRAW - 7200);
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).is_err());
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).is_err());
         assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &[]), ExecuteMsg::TransferNft {
             recipient: "bob".to_string(), token_id: "1".to_string(),
         }).unwrap_err().to_string().contains("closed"));
@@ -1908,8 +1986,64 @@ mod fixed_sunday_schedule_tests {
         env.block.time = Timestamp::from_seconds(DRAW);
         execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), ExecuteMsg::StartDraw {}).unwrap();
         assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().next_draw_at, next_sunday_draw(DRAW).unwrap());
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).is_err());
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).is_err());
         env.block.time = Timestamp::from_seconds(DRAW + 14400);
-        execute(deps.as_mut(), env, mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).unwrap();
+        execute(deps.as_mut(), env, mock_info("alice", &mint_funds), ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod immutable_number_tests {
+    use super::*;
+    use cosmwasm_std::{coins, from_json, Timestamp};
+    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
+
+    #[test]
+    fn canonical_range_and_duplicates() {
+        assert_eq!(canonical_numbers([53, 1, 4, 2, 3, 5]).unwrap(), [1, 2, 3, 4, 5, 53]);
+        for numbers in [[0, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 54], [1, 1, 3, 4, 5, 6]] {
+            assert!(canonical_numbers(numbers).is_err());
+        }
+    }
+
+    #[test]
+    fn mint_transfer_burn_preserve_numbers_and_counts() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(1_700_000_000);
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
+            nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
+            exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let funds = coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna");
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &funds),
+            ExecuteMsg::MintPass { numbers: [1,1,2,3,4,5] }).is_err());
+        execute(deps.as_mut(), env.clone(), mock_info("alice", &funds),
+            ExecuteMsg::MintPass { numbers: [53,5,4,3,2,1] }).unwrap();
+        let original = PASS_METADATA.load(deps.as_ref().storage, 1).unwrap();
+        assert_eq!(original.numbers, [1,2,3,4,5,53]);
+        let nft = nft_contract().tokens.load(deps.as_ref().storage, "1").unwrap();
+        assert_eq!(nft.extension, Some(original.clone()));
+        execute(deps.as_mut(), env.clone(), mock_info("alice", &[]),
+            ExecuteMsg::TransferNft { recipient: "bob".to_string(), token_id: "1".to_string() }).unwrap();
+        let nft = nft_contract().tokens.load(deps.as_ref().storage, "1").unwrap();
+        assert_eq!(nft.owner.as_str(), "bob");
+        assert_eq!(nft.extension, Some(original.clone()));
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &[]),
+            ExecuteMsg::BurnPass { token_id: 1 }).is_err());
+        execute(deps.as_mut(), env.clone(), mock_info("bob", &[]),
+            ExecuteMsg::BurnPass { token_id: 1 }).unwrap();
+        let archived: PassMetadataResponse = from_json(query(deps.as_ref(), env.clone(),
+            QueryMsg::GetPassMetadata { token_id: 1 }).unwrap()).unwrap();
+        assert!(!archived.active);
+        assert_eq!(archived.metadata, original);
+        assert!(nft_contract().tokens.may_load(deps.as_ref().storage, "1").unwrap().is_none());
+        let counts: NftCountsResponse = from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetNftCounts {}).unwrap()).unwrap();
+        assert_eq!(counts, NftCountsResponse { total_minted: 1, total_burned: 1, active: 0 });
+        execute(deps.as_mut(), env.clone(), mock_info("bob", &funds),
+            ExecuteMsg::MintPass { numbers: [1,2,3,4,5,53] }).unwrap();
+        assert_eq!(PASS_METADATA.load(deps.as_ref().storage, 2).unwrap().numbers, original.numbers);
+        assert!(execute(deps.as_mut(), env, mock_info("bot", &[]), ExecuteMsg::StartDraw {}).is_err());
     }
 }
