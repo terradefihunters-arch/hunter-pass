@@ -117,7 +117,8 @@ fn reward_split(amount: Uint128) -> StdResult<(Uint128, Uint128)> {
 
 fn ensure_test(env: &Env) -> StdResult<()> {
     // Target chain is Phoenix-1; no production funds before review.
-    if env.block.chain_id != "hunter-pass-local" {
+    if env.block.chain_id != "hunter-pass-local"
+        && !(env.block.chain_id == "phoenix-1" && super::MAINNET_RELEASE_ENABLED) {
         return Err(StdError::generic_err("Phoenix-1 vault: local mock execution only until audited release."));
     }
     Ok(())
@@ -142,6 +143,10 @@ pub fn instantiate(deps: DepsMut, env: Env, info: MessageInfo, msg: InstantiateM
     no_native_funds(&info)?;
     if msg.protocol_fee_recipient != PROTOCOL_FEE_RECIPIENT {
         return Err(StdError::generic_err("Protocol fee recipient must match the fixed deployment address."));
+    }
+    if env.block.chain_id == "phoenix-1"
+        && msg.amp_luna_token != "terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct" {
+        return Err(StdError::generic_err("Expected published Phoenix-1 ampLUNA."));
     }
     let cfg = VaultConfig {
         principal_contract: deps.api.addr_validate(&msg.principal_contract)?,
