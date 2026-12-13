@@ -1,5 +1,7 @@
 #[cfg(feature = "jackpot-vault")]
 mod jackpot_vault;
+#[cfg(all(test, feature = "jackpot-vault"))]
+mod integration_tests;
 
 use cosmwasm_std::{
     entry_point, to_json_binary, BankMsg, Binary, Coin, CosmosMsg, Deps, DepsMut,
