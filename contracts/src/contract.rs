@@ -1,3 +1,6 @@
+#[cfg(feature = "jackpot-vault")]
+mod jackpot_vault;
+
 use cosmwasm_std::{
     entry_point, to_json_binary, BankMsg, Binary, Coin, CosmosMsg, Deps, DepsMut,
     DistributionMsg, Empty, Env, MessageInfo, Order, Reply, Response, StakingMsg, StdError, StdResult,
@@ -243,6 +246,8 @@ pub enum ExecuteMsg {
     ProcessDueUnstakes { limit: Option<u32> },
     ClaimRedemption { token_id: u64 },
 
+    // One-time binding by the config admin, after separately instantiating the vault.
+    BindJackpotVault { vault: String },
     StartDraw {},
     ResolveDraw { signature: Binary },
 
@@ -284,6 +289,7 @@ pub enum QueryMsg {
     Minter {},
 
     GetConfig {},
+    GetJackpotVault {},
     GetPassMetadata { token_id: u64 },
     GetCombinationCount { numbers: [u8; 6] },
     GetNftCounts {},
@@ -316,6 +322,15 @@ pub struct DrawsResponse {
 
 // Depolama Alanlari
 pub const CONFIG: Item<Config> = Item::new("config");
+const JACKPOT_VAULT: Item<cosmwasm_std::Addr> = Item::new("jackpot_vault_address");
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum VaultQuery { Config {} }
+#[derive(Serialize, Deserialize)]
+struct VaultConfigResponse {
+    principal_contract: cosmwasm_std::Addr,
+    amp_luna_token: cosmwasm_std::Addr,
+}
 pub const ACTIVE_TOKENS: Map<u64, ()> = Map::new("active_tokens");
 pub const REDEMPTIONS: Map<u64, RedemptionEntry> = Map::new("redemptions");
 // Outstanding exits only, ordered by due time rather than all historical NFTs.
@@ -402,7 +417,7 @@ fn nft_contract() -> HunterPassNft {
     Cw721ContractBase::default()
 }
 
-#[entry_point]
+#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
 pub fn instantiate(
     mut deps: DepsMut,
     env: Env,
@@ -482,7 +497,7 @@ pub fn instantiate(
         .add_attribute("validator", validator))
 }
 
-#[entry_point]
+#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
 pub fn execute(
     deps: DepsMut,
     env: Env,
@@ -529,6 +544,7 @@ pub fn execute(
         ExecuteMsg::ClaimRedemption { token_id } => execute_claim_redemption(deps, env, info, token_id),
         // This legacy branch has a single-ID native-LUNA draw. Never run it
         // for numbered passes. A separate audited 6/53 + ampLUNA engine is required.
+        ExecuteMsg::BindJackpotVault { vault } => bind_jackpot_vault(deps, env, info, vault),
         ExecuteMsg::StartDraw {} => {
             if CONFIG.load(deps.storage)?.active_nft_count != 0 {
                 return Err(StdError::generic_err("6/53 draw engine is not implemented in this development contract."));
@@ -550,6 +566,24 @@ pub fn execute(
     }
 }
 
+fn bind_jackpot_vault(deps: DepsMut, env: Env, info: MessageInfo, vault: String) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
+    let cfg = CONFIG.load(deps.storage)?;
+    if info.sender.as_str() != cfg.admin.as_str() || !info.funds.is_empty() {
+        return Err(StdError::generic_err("Only the config admin can bind a vault without funds."));
+    }
+    if JACKPOT_VAULT.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Jackpot vault is already bound."));
+    }
+    let vault = deps.api.addr_validate(&vault)?;
+    let remote: VaultConfigResponse = deps.querier.query_wasm_smart(vault.clone(), &VaultQuery::Config {})?;
+    if remote.principal_contract != env.contract.address || remote.amp_luna_token == vault
+        || vault == env.contract.address || remote.amp_luna_token == env.contract.address {
+        return Err(StdError::generic_err("Vault is not configured for this principal contract."));
+    }
+    JACKPOT_VAULT.save(deps.storage, &vault)?;
+    Ok(Response::new().add_attribute("action", "bind_jackpot_vault").add_attribute("vault", vault.as_str()))
+}
 fn execute_cw721_action(
     deps: DepsMut,
     env: Env,
@@ -1133,7 +1167,7 @@ fn split_jackpot(pot: Uint128, winners: u64) -> StdResult<(Uint128, Uint128)> {
 /// Every staking mutation must pass through one of these two reply stages.
 /// No deposit, unbonded principal, or unsolicited Bank transfer is ever
 /// recorded as a prize merely because it sits in the contract balance.
-#[entry_point]
+#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
 pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
     let config = CONFIG.load(deps.storage)?;
     let current_balance = deps.querier
@@ -1276,7 +1310,7 @@ fn execute_update_config(
 }
 
 /// 8. MIGRATE: Mevcut sozlesme adresini ve tum NFT/LUNA verilerini koruyarak kodu gunceller
-#[entry_point]
+#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
 pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> {
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
     let mut config = CONFIG.load(deps.storage)?;
@@ -1340,7 +1374,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
         .add_attribute("version", CONTRACT_VERSION))
 }
 
-#[entry_point]
+#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     let nft = nft_contract();
     match msg {
@@ -1367,6 +1401,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::Minter {} => nft.query(deps, env, Cw721BaseQueryMsg::Minter {}),
 
         QueryMsg::GetConfig {} => to_json_binary(&CONFIG.load(deps.storage)?),
+        QueryMsg::GetJackpotVault {} => to_json_binary(&JACKPOT_VAULT.may_load(deps.storage)?),
         QueryMsg::GetPassMetadata { token_id } => to_json_binary(&PassMetadataResponse {
             token_id,
             metadata: PASS_METADATA.load(deps.storage, token_id)?,
