@@ -13,7 +13,8 @@ use cw721_base::{
     Cw721Contract as Cw721ContractBase, ExecuteMsg as Cw721BaseExecuteMsg,
     QueryMsg as Cw721BaseQueryMsg,
 };
-use drand_verify::{derive_randomness, G2PubkeyRfc, Pubkey};
+mod vdf;
+use vdf::hash as derive_randomness;
 use serde::{Deserialize, Serialize};
 
 const CONTRACT_NAME: &str = "crates.io:hunter-pass";
@@ -91,11 +92,19 @@ fn ensure_burn_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()>
     }
     Ok(())
 }
-const DRAND_DELAY_SECS: u64 = 120;
-const DRAND_PERIOD_SECS: u64 = 3;
-const DRAND_GENESIS_TIME: u64 = 1_692_803_367;
-const DRAND_QUICKNET_PUBLIC_KEY_HEX: &str =
-    "83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a";
+// Experimental VDF draw: no external beacon; only development chains.
+const VDF_DRAW_TIMEOUT_SECS: u64 = DAY_SECS;
+const VDF_MIN_BLOCKS: u64 = 5;
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VdfChallenge {
+    pub week: u64,
+    pub seed: Binary,
+    pub steps: u64,
+    pub source_height: u64,
+    pub ready_height: u64,
+    pub expires_at: u64,
+}
+const VDF_CHALLENGE: Item<VdfChallenge> = Item::new("experimental_vdf_challenge_v1");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
@@ -243,7 +252,8 @@ pub enum ExecuteMsg {
     HarvestRewards {},
     ConvertRewards {},
     StartDraw {},
-    ResolveDraw { signature: Binary },
+    ResolveDraw { output: Binary, proof: Vec<Binary> },
+    ExpireDraw {},
     ProcessPayouts {},
 
     // The sole privileged operation: move the entire actual bonded stake.
@@ -290,6 +300,7 @@ pub enum QueryMsg {
     GetPayoutStatus {},
     GetRecentNumberDraws { limit: Option<u32> },
     GetDrawStatus {},
+    GetVdfChallenge {},
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -697,9 +708,13 @@ pub fn execute(
             no_draw_funds(&info)?;
             execute_start_draw(deps, env)
         },
-        ExecuteMsg::ResolveDraw { signature } => {
+        ExecuteMsg::ResolveDraw { output, proof } => {
             no_draw_funds(&info)?;
-            execute_resolve_number_draw(deps, env, signature)
+            execute_resolve_number_draw(deps, env, output, proof)
+        },
+        ExecuteMsg::ExpireDraw {} => {
+            no_draw_funds(&info)?;
+            execute_expire_draw(deps, env)
         },
         ExecuteMsg::ProcessPayouts {} => {
             no_draw_funds(&info)?;
@@ -1254,17 +1269,31 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     let week = config.current_week.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Draw week overflow."))?;
     config.next_draw_at = next_sunday_draw(scheduled)?;
-    if config.active_nft_count == 0 {
+    if config.active_nft_count == 0 || now >= scheduled.checked_add(VDF_DRAW_TIMEOUT_SECS).ok_or_else(|| StdError::generic_err("Draw deadline overflow."))? {
         // No eligible NFT; do not pay or consume any reserved rewards.
         config.current_week = week;
         CONFIG.save(deps.storage, &config)?;
-        return Ok(Response::new().add_attribute("action", "skip_empty_draw")
+        return Ok(Response::new().add_attribute("action", if config.active_nft_count == 0 { "skip_empty_draw" } else { "skip_expired_draw" })
             .add_attribute("week", week.to_string()));
     }
 
-    // Fixed beacon round from the scheduled Sunday, not the keeper's arrival time.
-    let target_round = drand_round_for_timestamp(scheduled.checked_add(DRAND_DELAY_SECS)
-        .ok_or_else(|| StdError::generic_err("Drand target timestamp overflow."))?)?;
+    // DEVELOPMENT ONLY: block height/time is authenticated by the host but
+    // selectable by the start caller/proposer. NOT secure lottery entropy.
+    // Fixed after start; no caller-supplied seed or proof parameters.
+    let target_round = env.block.height; // legacy response field: source block height
+    let mut material = b"HunterPass/experimental-vdf/seed/v1".to_vec();
+    material.extend_from_slice(&vdf::hash(env.block.chain_id.as_bytes()));
+    material.extend_from_slice(&vdf::hash(env.contract.address.as_bytes()));
+    material.extend_from_slice(&week.to_be_bytes());
+    material.extend_from_slice(&scheduled.to_be_bytes());
+    material.extend_from_slice(&target_round.to_be_bytes());
+    material.extend_from_slice(&env.block.time.nanos().to_be_bytes());
+    let challenge = VdfChallenge {
+        week, seed: Binary::from(vdf::hash(&material).to_vec()),
+        steps: vdf::STEPS, source_height: target_round,
+        ready_height: target_round.checked_add(VDF_MIN_BLOCKS).ok_or_else(|| StdError::generic_err("Block height overflow."))?,
+        expires_at: scheduled.checked_add(VDF_DRAW_TIMEOUT_SECS).ok_or_else(|| StdError::generic_err("Draw deadline overflow."))?,
+    };
     let balance = jackpot_balance(deps.as_ref(), &env)?;
     if !balance.reserved_amp_luna.is_zero() { return Err(StdError::generic_err("Vault still has reserved funds.")); }
     PENDING_DRAW.save(deps.storage, &PendingDraw {
@@ -1279,24 +1308,12 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     // All accepted inflows stop at the scheduled cutoff, even if the keeper
     // starts late. The vault excludes unsynchronized CW20 transfers.
     DRAW_POT.save(deps.storage, &balance.available_amp_luna)?;
+    VDF_CHALLENGE.save(deps.storage, &challenge)?;
     Ok(Response::new()
         .add_attribute("action", "start_draw")
         .add_attribute("week", week.to_string())
-        .add_attribute("drand_round", target_round.to_string()))
-}
-
-fn verify_quicknet(round: u64, signature: &Binary) -> StdResult<[u8; 32]> {
-    if signature.len() != 48 { return Err(StdError::generic_err("Invalid Quicknet signature length.")); }
-    let key: [u8; 96] = hex::decode(DRAND_QUICKNET_PUBLIC_KEY_HEX)
-        .map_err(|_| StdError::generic_err("Invalid configured public key."))?
-        .try_into().map_err(|_| StdError::generic_err("Invalid public key length."))?;
-    let verifier = G2PubkeyRfc::from_fixed(key)
-        .map_err(|_| StdError::generic_err("Invalid Quicknet public key."))?;
-    if !verifier.verify(round, b"", signature.as_slice())
-        .map_err(|_| StdError::generic_err("Invalid Quicknet proof."))? {
-        return Err(StdError::generic_err("Quicknet signature does not match the fixed round."));
-    }
-    Ok(derive_randomness(signature.as_slice()))
+        .add_attribute("vdf_source_height", target_round.to_string())
+        .add_attribute("vdf_steps", vdf::STEPS.to_string()))
 }
 
 fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw) -> StdResult<()> {
@@ -1310,24 +1327,24 @@ fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw
     PAYOUT.remove(storage);
     DRAW_POT.remove(storage);
     PENDING_DRAW.remove(storage);
+    VDF_CHALLENGE.remove(storage);
     Ok(())
 }
 
-fn execute_resolve_number_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult<Response> {
+fn execute_resolve_number_draw(deps: DepsMut, env: Env, output: Binary, proof: Vec<Binary>) -> StdResult<Response> {
     ensure_development_chain(&env)?;
     let pending = PENDING_DRAW.load(deps.storage)?;
     if PAYOUT.may_load(deps.storage)?.is_some() {
         return Err(StdError::generic_err("Draw already verified."));
     }
-    let ready = pending.target_round.checked_sub(1)
-        .and_then(|r| r.checked_mul(DRAND_PERIOD_SECS))
-        .and_then(|r| r.checked_add(DRAND_GENESIS_TIME))
-        .ok_or_else(|| StdError::generic_err("Invalid round time."))?;
-    if env.block.time.seconds() < ready {
-        return Err(StdError::generic_err("The fixed beacon round is not yet due."));
+    let challenge = VDF_CHALLENGE.load(deps.storage)?;
+    if challenge.week != pending.week || challenge.source_height != pending.target_round
+        || challenge.steps != vdf::STEPS || env.block.height < challenge.ready_height
+        || env.block.time.seconds() >= challenge.expires_at {
+        return Err(StdError::generic_err("VDF challenge is not ready or has expired."));
     }
     let pot = DRAW_POT.load(deps.storage)?;
-    let numbers = sample_six(verify_quicknet(pending.target_round, &signature)?)?;
+    let numbers = sample_six(vdf::verify(challenge.seed.as_slice(), &output, &proof)?)?;
     let combo = combination_key(numbers)?;
     let winner_count = COMBINATION_COUNTS.may_load(deps.storage, combo)?.unwrap_or_default();
     let (share, _) = split_jackpot(pot, winner_count)?;
@@ -1346,6 +1363,28 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, signature: Binary) -> St
         finish_number_draw(deps.storage, &draw)?;
     } else { PAYOUT.save(deps.storage, &draw)?; }
     Ok(response)
+}
+
+// Permissionless timeout; no reroll of this week, no transfer or prize spend.
+// A verified payout must finish normally and cannot be canceled.
+fn execute_expire_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
+    let pending = PENDING_DRAW.load(deps.storage)?;
+    let challenge = VDF_CHALLENGE.load(deps.storage)?;
+    if challenge.week != pending.week || env.block.time.seconds() < challenge.expires_at
+        || PAYOUT.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Only an expired, unverified draw can be canceled."));
+    }
+    let mut cfg = CONFIG.load(deps.storage)?;
+    if cfg.current_week.checked_add(1) != Some(pending.week) {
+        return Err(StdError::generic_err("Draw week mismatch."));
+    }
+    cfg.current_week = pending.week;
+    CONFIG.save(deps.storage, &cfg)?;
+    PENDING_DRAW.remove(deps.storage);
+    VDF_CHALLENGE.remove(deps.storage);
+    DRAW_POT.remove(deps.storage);
+    Ok(Response::new().add_attribute("action", "expire_vdf_draw")
+        .add_attribute("week", pending.week.to_string()))
 }
 
 fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
@@ -1394,17 +1433,7 @@ fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
     Ok(response)
 }
 
-fn drand_round_for_timestamp(timestamp: u64) -> StdResult<u64> {
-    if timestamp < DRAND_GENESIS_TIME {
-        return Err(StdError::generic_err("Timestamp is earlier than drand genesis."));
-    }
-    let elapsed = timestamp - DRAND_GENESIS_TIME;
-    let rounded = elapsed.checked_add(DRAND_PERIOD_SECS - 1)
-        .ok_or_else(|| StdError::generic_err("Drand round overflow."))?;
-    Ok((rounded / DRAND_PERIOD_SECS).saturating_add(1))
-}
-
-/// Rejection sampling over SHA-256-expanded drand output avoids modulo bias.
+/// Rejection sampling over SHA-256-expanded VDF output avoids modulo bias.
 fn uniform_index(seed: [u8; 32], count: usize) -> StdResult<usize> {
     let n = u64::try_from(count)
         .map_err(|_| StdError::generic_err("Too many active passes."))?;
@@ -1728,6 +1757,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
                 .collect::<StdResult<Vec<DrawRecord>>>()?;
             to_json_binary(&DrawsResponse { draws })
         }
+        QueryMsg::GetVdfChallenge {} => to_json_binary(&VDF_CHALLENGE.may_load(deps.storage)?),
         QueryMsg::GetDrawStatus {} => {
             let config = CONFIG.load(deps.storage)?;
             let pending_draw = PENDING_DRAW.may_load(deps.storage)?;
@@ -2084,11 +2114,8 @@ mod added_security_tests {
             withdrawn_staking_rewards_uluna: Some(Uint128::new(35_000_000)),
             prize_uluna: Some(Uint128::new(35_000_000)),
         }).unwrap();
-        let signature = hex::decode(
-            "b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92"
-        ).unwrap();
         let result = execute(deps.as_mut(), env, mock_info("bot", &[]),
-            ExecuteMsg::ResolveDraw { signature: Binary::from(signature) });
+            ExecuteMsg::ResolveDraw { output: Binary::from(vec![0u8;256]), proof: vec![] });
         assert!(result.is_err());
         assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(35_000_000));
         assert!(PENDING_DRAW.may_load(deps.as_ref().storage).unwrap().is_some());
@@ -2243,12 +2270,6 @@ mod added_security_tests {
         assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(100_000_000));
     }
 
-    #[test]
-    fn quicknet_round_calculation_is_future_safe() {
-        assert_eq!(drand_round_for_timestamp(DRAND_GENESIS_TIME).unwrap(), 1);
-        assert_eq!(drand_round_for_timestamp(DRAND_GENESIS_TIME + 3).unwrap(), 2);
-        assert_eq!(drand_round_for_timestamp(DRAND_GENESIS_TIME + 120).unwrap(), 41);
-    }
 
     #[test]
     fn rejection_sampled_index_is_in_range() {
@@ -2259,16 +2280,6 @@ mod added_security_tests {
         }
     }
 
-    #[test]
-    fn quicknet_signature_vector_verifies() {
-        let pk_bytes = hex::decode(DRAND_QUICKNET_PUBLIC_KEY_HEX).unwrap();
-        let public_key: [u8; 96] = pk_bytes.try_into().unwrap();
-        let verifier = G2PubkeyRfc::from_fixed(public_key).unwrap();
-        let signature = hex::decode(
-            "b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92"
-        ).unwrap();
-        assert!(verifier.verify(123, b"", &signature).unwrap());
-    }
 }
 
 #[cfg(test)]
