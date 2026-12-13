@@ -2626,3 +2626,80 @@ mod eris_adapter_tests {
         assert!(execute(deps.as_mut(), env, keeper, ExecuteMsg::ConvertRewards {}).unwrap().messages.is_empty());
     }
 }
+
+#[cfg(test)]
+mod automatic_number_payout_tests {
+    use super::*;
+    use cosmwasm_std::{coins, from_json, Timestamp};
+    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
+
+    #[test]
+    fn verified_proof_selects_only_matching_active_nfts_in_bounded_batches() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "hunter-pass-local".into();
+        env.block.time = Timestamp::from_seconds(1798999200 - 7201);
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: "validator".into(), denom: None,
+            nft_name: None, nft_symbol: None, base_token_uri: None,
+            entry_deposit_uluna: None, exit_return_uluna: None,
+            extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let sig = Binary::from(hex::decode("b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92").unwrap());
+        let numbers = sample_six(verify_quicknet(123, &sig).unwrap()).unwrap();
+        assert!(verify_quicknet(124, &sig).is_err());
+        assert!(verify_quicknet(123, &Binary::from(vec![0u8; 48])).is_err());
+        for i in 1..=27 {
+            let owner = if i % 2 == 0 { "alice" } else { "bobby" };
+            execute(deps.as_mut(), env.clone(), mock_info(owner, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+                ExecuteMsg::MintPass { numbers }).unwrap();
+        }
+        let different = if numbers == [1,2,3,4,5,6] { [1,2,3,4,5,7] } else { [1,2,3,4,5,6] };
+        execute(deps.as_mut(), env.clone(), mock_info("nonwinner", &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+            ExecuteMsg::MintPass { numbers: different }).unwrap();
+        execute(deps.as_mut(), env.clone(), mock_info("bobby", &[]), ExecuteMsg::BurnPass { token_id: 1 }).unwrap();
+        // Historical genuine round vector, injected as a fixture rather than
+        // claiming it is the round of the 2027 weekly schedule.
+        JACKPOT_VAULT.save(deps.as_mut().storage, &cosmwasm_std::Addr::unchecked("jackpotvault")).unwrap();
+        DRAW_POT.save(deps.as_mut().storage, &Uint128::new(2601)).unwrap();
+        PENDING_DRAW.save(deps.as_mut().storage, &PendingDraw {
+            week: 1, target_round: 123, started_at: env.block.time.seconds(),
+            balance_before_withdraw_uluna: Uint128::zero(),
+            withdrawn_staking_rewards_uluna: None, prize_uluna: None,
+        }).unwrap();
+        let keeper = mock_info("keeper", &[]);
+        let resolve = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ResolveDraw { signature: sig.clone() }).unwrap();
+        assert_eq!(resolve.messages.len(), 1);
+        assert_eq!(PAYOUT.load(deps.as_ref().storage).unwrap().winner_count, 26);
+        assert!(execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ResolveDraw { signature: sig }).is_err());
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &[]),
+            ExecuteMsg::TransferNft { recipient: "otherwallet".into(), token_id: "2".into() }).is_err());
+        let first = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ProcessPayouts {}).unwrap();
+        match &first.messages[0].msg {
+            CosmosMsg::Wasm(WasmMsg::Execute { msg, contract_addr, .. }) => {
+                assert_eq!(contract_addr, "jackpotvault");
+                match from_json::<VaultExecute>(msg).unwrap() {
+                    VaultExecute::PayBatch { week, winners } => {
+                        assert_eq!(week, 1);
+                        assert_eq!(winners.len(), 25);
+                        assert_eq!(winners[0].token_id, 2);
+                        assert_eq!(winners[0].recipient, "alice");
+                        assert_eq!(winners[24].token_id, 26);
+                    }
+                    _ => panic!("Expected payment batch"),
+                }
+            }
+            _ => panic!("Expected vault execution"),
+        }
+        assert_eq!(PAYOUT.load(deps.as_ref().storage).unwrap().processed, 25);
+        let second = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ProcessPayouts {}).unwrap();
+        assert_eq!(second.messages.len(), 1);
+        let history = NUMBER_DRAWS.load(deps.as_ref().storage, 1).unwrap();
+        assert_eq!(history.processed, 26);
+        assert_eq!(history.share_amp, Uint128::new(100));
+        assert_eq!(history.paid_amp, Uint128::new(2600));
+        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().active_nft_count, 27);
+        assert!(PENDING_DRAW.may_load(deps.as_ref().storage).unwrap().is_none());
+        assert!(execute(deps.as_mut(), env, keeper, ExecuteMsg::ProcessPayouts {}).is_err());
+    }
+}
