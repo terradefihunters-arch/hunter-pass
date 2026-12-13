@@ -407,13 +407,15 @@
         <div id="redemption-card" class="hidden bg-cardDark gold-border rounded-2xl p-4 sm:p-5 shadow-luxury space-y-3.5">
           <div class="flex items-center justify-between gap-2">
             <div>
-              <h2 class="font-display font-bold text-sm sm:text-base text-white tracking-wide">Estimated 25–25–28-Day Estimated Redemption Queue (900 LUNA)</h2>
+              <h2 class="font-display font-bold text-sm sm:text-base text-white tracking-wide">Redemption Queue (900 LUNA)</h2>
               <p class="text-[11px] text-zinc-400">4–7 Days Until Batch Unstake + 21 Days Unbonding</p>
             </div>
             <span class="font-mono text-xs text-emerald-400 shrink-0">900 LUNA</span>
           </div>
 
           <p class="text-xs text-zinc-400">Claim when unbonding is complete. Unclaimed principal stays reserved for its owner and never funds prizes.</p>
+          <div class="flex flex-wrap gap-2"><button onclick="processUnstaking()" class="gold-cta rounded-lg px-3 py-2 text-xs font-bold text-zinc-950">Process Unstaking (Demo)</button><button onclick="advanceDemoDay()" class="border border-zinc-700 rounded-lg px-3 py-2 text-xs">Advance Demo Day</button></div>
+          <p class="text-xs text-zinc-400">Manual batches: up to 50 eligible Passes, at least 3 days apart. Eligible 4 days after burn. Claim opens 21 days after actual unstake.</p>
           <div id="redemption-list" class="space-y-2.5">
             <!-- Populated by JS -->
           </div>
@@ -499,6 +501,8 @@
         { id: 119 }
       ],
       redemptions: [],
+      demoDay: 0,
+      lastUnstakeDay: -3,
       pastDraws: [
         { week: 18, passId: 74, winner: 'terra1k9x...42mp', prize: 382.80, tx: '8F4A...91C2', isNew: false },
         { week: 17, passId: 112, winner: 'terra1q7v...9r3x', prize: 379.40, tx: '3C19...77E0', isNew: false },
@@ -710,12 +714,9 @@
         } else {
           redemptionCard.classList.remove('hidden');
           redemptionList.innerHTML = state.redemptions.map(item => {
-            const isMatured = item.daysElapsed >= item.totalDays;
-            const pct = Math.max(4, Math.min(100, Math.round((item.daysElapsed / item.totalDays) * 100)));
-            const statusLine = isMatured
-              ? 'Demo Day 28 / 28 Completed • Ready to Claim 900 LUNA'
-              : `Demo Day ${item.daysElapsed} / ${item.totalDays} • Exit batches every 3 days (4–7d before unstake, then 21d)`;
-
+            const isMatured = item.unstakeTriggered && state.demoDay >= item.unlockDay;
+            const pct = item.unstakeTriggered ? Math.min(100, Math.max(0, (state.demoDay - item.unlockDay + 21) / 21 * 100)) : 0;
+            const statusLine = isMatured ? 'Ready to claim' : item.unstakeTriggered ? `Unbonding: ${item.unlockDay - state.demoDay} days remaining` : state.demoDay < item.burnDay + 4 ? `Extra staking: ${item.burnDay + 4 - state.demoDay} days remaining` : 'Waiting for manual unstake';
             return `
               <div class="bg-[#090A0F] border border-zinc-800/90 rounded-xl p-3.5 space-y-2.5">
                 <div class="flex items-center justify-between gap-2 text-xs">
@@ -727,13 +728,13 @@
                 </div>
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="text-[11px] text-zinc-400">${statusLine}</span>
-                  <button onclick="claimMaturedRedemption(${item.id})"
+                  <button onclick="claimMaturedRedemption(${item.id})" ${isMatured ? '' : 'disabled'}
                           class="shrink-0 py-1.5 px-3 rounded-lg text-[11px] font-bold transition ${
                             isMatured
                               ? 'gold-cta text-zinc-950'
                               : 'bg-zinc-900 text-zinc-400 border border-zinc-700/80 hover:border-amber-500/35 hover:text-amber-300'
                           }">
-                    ${isMatured ? 'Claim 900 LUNA' : 'Simulate Day 28'}
+                    ${isMatured ? 'Claim 900 LUNA' : 'Not yet claimable'}
                   </button>
                 </div>
               </div>
@@ -805,8 +806,8 @@
       // Burning a Pass does not change accrued staking rewards.
       state.redemptions.unshift({
         id: passId,
-        daysElapsed: 1,
-        totalDays: 28,
+        burnDay: state.demoDay,
+        unlockDay: null,
         unstakeTriggered: false,
         amount: 900
       });
@@ -817,29 +818,31 @@
       showToast(`Demo: Hunter Pass #${formatId(passId)} burned. Exit is estimated 25–28 days with on-time batches.`);
     }
 
-    function claimMaturedRedemption(passId) {
-      const target = state.redemptions.find(r => r.id === passId);
-      if (!target) return;
-
-      if (target.daysElapsed < target.totalDays) {
-        target.daysElapsed = target.totalDays;
-        target.unstakeTriggered = true;
-        state.totalStakedLuna = Math.max(0, state.totalStakedLuna - target.amount);
-        renderMetricsAndOdds();
-        renderWalletAndPasses();
-        showToast(`Demo: Hunter Pass #${formatId(passId)} reached Day 28/28. Actual chain exit requires completed unbonding.`);
-        return;
-      }
-
-      state.redemptions = state.redemptions.filter(r => r.id !== passId);
-      if (state.walletConnected) {
-        state.walletBalance += target.amount;
-      }
-
+    function advanceDemoDay() {
+      state.demoDay++;
+      renderWalletAndPasses();
+      showToast('Demo day ' + state.demoDay);
+    }
+    function processUnstaking() {
+      if (!state.walletConnected) return showToast('Connect demo wallet first.', 'error');
+      if (state.demoDay - state.lastUnstakeDay < 3) return showToast('Wait until the next batch window.', 'error');
+      const due = state.redemptions.filter(r => !r.unstakeTriggered && state.demoDay >= r.burnDay + 4).slice(-50);
+      if (!due.length) return showToast('No eligible redemptions.');
+      for (const r of due) { r.unstakeTriggered = true; r.unlockDay = state.demoDay + 21; }
+      state.lastUnstakeDay = state.demoDay;
+      state.totalStakedLuna -= due.reduce((sum,r) => sum+r.amount,0);
       renderMetricsAndOdds();
       renderWalletAndPasses();
-
-      showToast(`Claimed ${target.amount} LUNA for Hunter Pass #${formatId(passId)}!`);
+      showToast('Demo: started 21-day unbonding for ' + due.length + ' Passes.');
+    }
+    function claimMaturedRedemption(passId) {
+      const target = state.redemptions.find(r => r.id === passId);
+      if (!state.walletConnected || !target || !target.unstakeTriggered || state.demoDay < target.unlockDay) return;
+      state.redemptions = state.redemptions.filter(r => r.id !== passId);
+      state.walletBalance += target.amount;
+      renderMetricsAndOdds();
+      renderWalletAndPasses();
+      showToast('Demo: claimed ' + target.amount + ' LUNA.');
     }
 
     function simulateWeeklyDraw() {
