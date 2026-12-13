@@ -88,10 +88,9 @@ function makeReader(config,fetcher){
   }
   async function walletData(owner,startAfter){
     assert(terraAddress(owner),"Invalid wallet address");await verify();
-    const [tokens,exits,amp]=await Promise.all([
+    const [tokens,exits]=await Promise.all([
       smart(config.principal,{tokens:{owner,start_after:startAfter||null,limit:20}}),
-      exitPage(owner),
-      smart(config.ampToken,{balance:{address:owner}})
+      exitPage(owner)
     ]);
     assert(Array.isArray(tokens?.tokens)&&tokens.tokens.length<=20&&Array.isArray(exits?.exits),"Invalid wallet response");
     const passes=await Promise.all(tokens.tokens.map(async id=>{
@@ -100,7 +99,7 @@ function makeReader(config,fetcher){
       assert(meta?.active===true&&String(meta.token_id)===id&&current?.owner===owner,"NFT ownership changed; refresh");
       return {id,numbers:numbers(meta.metadata.numbers)};
     }));
-    uint(amp.balance);return {passes,exits:exits.exits,nextExit:exits.next,amp:amp.balance,next:tokens.tokens.length===20?tokens.tokens[19]:null};
+    return {passes,exits:exits.exits,nextExit:exits.next,next:tokens.tokens.length===20?tokens.tokens[19]:null};
   }
   return {configured,publicData,walletData,async redemptionData(owner,cursor){await verify();return exitPage(owner,cursor)}};
 }
@@ -110,7 +109,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   function node(tag,value,cls){const el=doc.createElement(tag);if(value!==undefined)el.textContent=String(value);if(cls)el.className=cls;return el}
   function balls(parent,nums){parent.replaceChildren();for(const n of nums)parent.append(node("span",n,"ball"+(n==="–"?" empty":"")))}
   function blankPublic(message){
-    clock=null;for(const id of ["jackpot","vault-total","reserved-prizes","unallocated-prizes","stake","active-nfts","minted-count","burned-count","nextdraw","drawweek"])set(id,"—");
+    clock=null;for(const id of ["jackpot","stake","active-nfts","nextdraw","drawweek"])set(id,"—");
     set("outcome","No verified result");set("payout-status","");set("chain-status",message);balls($("winning"),Array(6).fill("–"));
     const row=node("tr"),cell=node("td","No verified results","muted");cell.colSpan=6;row.append(cell);$("history").replaceChildren(row);
   }
@@ -123,10 +122,9 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     set("nextdraw",Math.floor(remaining/86400)+"d "+String(Math.floor(remaining%86400/3600)).padStart(2,"0")+"h "+String(Math.floor(remaining%3600/60)).padStart(2,"0")+"m");
   }
   function renderPublic(d){
-    set("jackpot",units(d.vault.available_amp_luna));set("vault-total",units(d.vault.amp_luna_balance));
-    set("reserved-prizes",units(d.vault.reserved_amp_luna));set("unallocated-prizes",units(d.vault.unallocated_amp_luna));
+    set("jackpot",units(d.vault.available_amp_luna));
     set("stake",units(d.cfg.total_staked_uluna));set("active-nfts",uint(d.counts.active).toLocaleString("en-US"));
-    set("minted-count",uint(d.counts.total_minted).toLocaleString("en-US"));set("burned-count",uint(d.counts.total_burned).toLocaleString("en-US"));
+
     clock={blockTime:d.blockTime,observedAt:win.performance.now(),next:smallUint(d.status.next_draw_at),pending:!!d.status.pending_draw};tick();
     const last=d.history[0];balls($("winning"),last?last.numbers:Array(6).fill("–"));
     set("drawweek",last?"Week "+last.week:"—");set("outcome",last?last.winner_count+" matching NFT(s)":"No settled number draw");
@@ -135,7 +133,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     if(!rows.length){const tr=node("tr"),td=node("td","No settled draws","muted");td.colSpan=6;tr.append(td);rows.push(tr)}
     $("history").replaceChildren(...rows);set("chain-status","Phoenix-1 · On-chain read-only · "+new Date(d.blockTime).toISOString().slice(11,19)+" UTC");
   }
-  function clearPrivate(message){privateNext=null;exitNext=null;$("more-exits").hidden=true;$("more-passes").hidden=true;set("amp-wallet","—");$("passes").replaceChildren();$("exits").replaceChildren();set("nft-status",message)}
+  function clearPrivate(message){privateNext=null;exitNext=null;$("more-exits").hidden=true;$("more-passes").hidden=true;$("passes").replaceChildren();$("exits").replaceChildren();set("nft-status",message)}
   function renderExits(exits,append){
     if(!append)$("exits").replaceChildren();
     for(const r of exits){const div=node("div",undefined,"pass"),btn=node("button","Claim");btn.disabled=true;div.append(node("span","Pass #"+r.entry.token_id+" · "+units(r.entry.amount_uluna)+" LUNA · "+(r.is_matured?"Matured":String(r.stage||"Pending"))),btn);$("exits").append(div)}
@@ -152,7 +150,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   async function refreshPrivate(append=false){
     const id=++privateGeneration,account=owner;
     if(!account){clearPrivate("Connect wallet to read your NFTs and redemptions.");return}
-    if(!reader.configured()){clearPrivate("Waiting for verified contract deployment.");return}
+    if(!reader.configured()){clearPrivate("");return}
     if(!append)clearPrivate("Reading wallet data…");
     privateBusy=true;$("more-passes").disabled=true;
     try{
@@ -160,7 +158,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
       if(id!==privateGeneration||owner!==account)return;
       if(!append)$("passes").replaceChildren();
       for(const pass of data.passes){const div=node("div",undefined,"pass"),label=node("strong","Pass #"+pass.id),nums=node("div",undefined,"balls");balls(nums,pass.numbers);const btn=node("button","Burn");btn.disabled=true;div.append(label,nums,btn);$("passes").append(div)}
-      set("amp-wallet",units(data.amp)+" ampLUNA");set("nft-status",data.passes.length||append?"Read-only NFT data":"No active NFTs");
+      set("nft-status",data.passes.length||append?"":"No active NFTs");
       if(!append){renderExits(data.exits,false);exitNext=data.nextExit;$("more-exits").hidden=exitNext===null;}
       privateNext=data.next;$("more-passes").hidden=!privateNext;
     }catch(e){if(id===privateGeneration)clearPrivate("Wallet contract data unavailable. Refresh to retry.")}
@@ -168,14 +166,14 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   }
   async function refresh(){
     if(loading)return;loading=true;const id=++generation;
-    try{if(!reader.configured()){blankPublic("Phoenix-1 · Awaiting verified contract addresses");return}const d=await reader.publicData();if(id===generation)renderPublic(d)}
+    try{if(!reader.configured()){blankPublic("Phoenix-1 · Not deployed");return}const d=await reader.publicData();if(id===generation)renderPublic(d)}
     catch(e){if(id===generation)blankPublic("Phoenix-1 contract data unavailable · Refresh to retry")}
     finally{loading=false}
   }
   $("chain-refresh").onclick=()=>{refresh();if(!privateBusy)refreshPrivate()};
   $("more-passes").onclick=()=>{if(privateNext&&!privateBusy)refreshPrivate(true)};
   $("more-exits").onclick=moreExits;
-  blankPublic("Phoenix-1 · Awaiting verified contract addresses");refresh();
+  blankPublic("Phoenix-1 · Not deployed");refresh();
   win.setInterval(refresh,30000);win.setInterval(tick,1000);
   return {setOwner(address){owner=address||null;privateBusy=false;refreshPrivate()},refresh};
 }
