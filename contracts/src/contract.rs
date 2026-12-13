@@ -2341,3 +2341,109 @@ mod vault_binding_tests {
         assert_eq!(result.unwrap().as_str(), "correctvault");
     }
 }
+
+#[cfg(test)]
+mod eris_adapter_tests {
+    use super::*;
+    use cosmwasm_std::{coins, from_json, ContractResult, SubMsgResponse, SubMsgResult, SystemResult, WasmQuery};
+    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
+    use std::sync::{Arc, Mutex};
+
+    const FEE: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
+    fn ok_reply(id: u64) -> Reply {
+        Reply { id, result: SubMsgResult::Ok(SubMsgResponse { events: vec![], data: None }) }
+    }
+
+    #[test]
+    fn eris_reward_conversion_preserves_principal_and_verifies_fee_and_jackpot() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "pisco-1".into();
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: "validator".into(), denom: None, nft_name: None,
+            nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
+            exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let principal = env.contract.address.clone();
+        let balances = Arc::new(Mutex::new([17u128, 200, 10]));
+        let read_balances = balances.clone();
+        let principal_for_query = principal.clone();
+        deps.querier.update_wasm(move |q| {
+            let bytes = match q {
+                WasmQuery::Smart { contract_addr, .. } if contract_addr == "jackpotvault" =>
+                    to_json_binary(&VaultConfigResponse {
+                        principal_contract: principal_for_query.clone(),
+                        amp_luna_token: cosmwasm_std::Addr::unchecked(ERIS_TEST_TOKEN),
+                        protocol_fee_recipient: cosmwasm_std::Addr::unchecked(FEE),
+                        protocol_fee_bps: 1000,
+                    }).unwrap(),
+                WasmQuery::Smart { contract_addr, .. } if contract_addr == ERIS_TEST_HUB =>
+                    to_json_binary(&ErisConfigResponse { stake_token: ERIS_TEST_TOKEN.into() }).unwrap(),
+                WasmQuery::Smart { contract_addr, msg } if contract_addr == ERIS_TEST_TOKEN =>
+                    match from_json::<AmpQuery>(msg).unwrap() {
+                        AmpQuery::Minter {} => to_json_binary(&Some(AmpMinter { minter: ERIS_TEST_HUB.into() })).unwrap(),
+                        AmpQuery::Balance { address } => {
+                            let b = read_balances.lock().unwrap();
+                            let amount = if address == principal_for_query.as_str() { b[0] }
+                                else if address == "jackpotvault" { b[1] }
+                                else if address == FEE { b[2] }
+                                else { panic!("Unexpected ampLUNA balance address") };
+                            to_json_binary(&AmpBalance { balance: Uint128::new(amount) }).unwrap()
+                        }
+                    },
+                _ => panic!("Unexpected wasm query"),
+            };
+            SystemResult::Ok(ContractResult::Ok(bytes))
+        });
+        let keeper = mock_info("keeper", &[]);
+        execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), ExecuteMsg::BindJackpotVault { vault: "jackpotvault".into() }).unwrap();
+        REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(1000)).unwrap();
+        MATURED_PRINCIPAL.save(deps.as_mut().storage, &Uint128::new(900)).unwrap();
+        deps.querier.update_balance(principal.to_string(), coins(1899, "uluna"));
+        assert!(execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ConvertRewards {}).is_err());
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
+        deps.querier.update_balance(principal.to_string(), coins(1900, "uluna"));
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("keeper", &coins(1, "uluna")), ExecuteMsg::ConvertRewards {}).is_err());
+        let mut mainnet = env.clone();
+        mainnet.block.chain_id = "phoenix-1".into();
+        assert!(execute(deps.as_mut(), mainnet, keeper.clone(), ExecuteMsg::ConvertRewards {}).is_err());
+        let bond = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ConvertRewards {}).unwrap();
+        assert_eq!(bond.messages.len(), 1);
+        assert_eq!(bond.messages[0].id, REPLY_ERIS_BOND_ID);
+        match &bond.messages[0].msg {
+            CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, msg, funds }) => {
+                assert_eq!(contract_addr, ERIS_TEST_HUB);
+                assert_eq!(funds, &coins(1000, "uluna"));
+                assert_eq!(msg, &to_json_binary(&ErisExecute::Bond { receiver: Some(principal.to_string()) }).unwrap());
+            }
+            _ => panic!("Expected Eris Bond"),
+        }
+        assert!(execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ConvertRewards {}).is_err());
+        // Mock the chain's post-Bond balance; old ampLUNA is not forwarded.
+        deps.querier.update_balance(principal.to_string(), coins(900, "uluna"));
+        assert!(reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_BOND_ID)).is_err());
+        balances.lock().unwrap()[0] = 817;
+        let send = reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_BOND_ID)).unwrap();
+        match &send.messages[0].msg {
+            CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, msg, funds }) => {
+                assert_eq!(contract_addr, ERIS_TEST_TOKEN);
+                assert!(funds.is_empty());
+                assert_eq!(msg, &to_json_binary(&AmpExecute::Send {
+                    contract: "jackpotvault".into(), amount: Uint128::new(800), msg: Binary::default()
+                }).unwrap());
+            }
+            _ => panic!("Expected CW20 Send"),
+        }
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
+        // Failure of final balance reconciliation must reject settlement.
+        *balances.lock().unwrap() = [17, 1000, 10];
+        assert!(reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_FORWARD_ID)).is_err());
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
+        *balances.lock().unwrap() = [17, 920, 90];
+        reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_FORWARD_ID)).unwrap();
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::zero());
+        assert_eq!(MATURED_PRINCIPAL.load(deps.as_ref().storage).unwrap(), Uint128::new(900));
+        assert!(ERIS_CONVERSION.may_load(deps.as_ref().storage).unwrap().is_none());
+        assert!(execute(deps.as_mut(), env, keeper, ExecuteMsg::ConvertRewards {}).unwrap().messages.is_empty());
+    }
+}
