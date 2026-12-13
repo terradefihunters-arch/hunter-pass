@@ -584,6 +584,7 @@ fn bind_jackpot_vault(deps: DepsMut, env: Env, info: MessageInfo, vault: String)
         return Err(StdError::generic_err("Vault is not configured for this principal contract."));
     }
     if remote.protocol_fee_bps != 1000
+        || remote.protocol_fee_recipient.as_str() != "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y"
         || remote.protocol_fee_recipient == env.contract.address
         || remote.protocol_fee_recipient == vault
         || remote.protocol_fee_recipient == remote.amp_luna_token {
@@ -2166,10 +2167,10 @@ mod vault_binding_tests {
         deps.querier.update_wasm(move |q| match q {
             WasmQuery::Smart { contract_addr, .. } => {
                 let cfg = VaultConfigResponse {
-                    principal_contract: if contract_addr == "correctvault" || contract_addr == "wrongfee" { principal.clone() }
+                    principal_contract: if matches!(contract_addr.as_str(), "correctvault" | "wrongfee" | "wrongrecipient") { principal.clone() }
                         else { cosmwasm_std::Addr::unchecked("anotherprincipal") },
                     amp_luna_token: cosmwasm_std::Addr::unchecked("amplunatest"),
-                    protocol_fee_recipient: cosmwasm_std::Addr::unchecked("protocolwallet"),
+                    protocol_fee_recipient: cosmwasm_std::Addr::unchecked(if contract_addr == "wrongrecipient" { "anotherwallet" } else { "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y" }),
                     protocol_fee_bps: if contract_addr == "wrongfee" { 2000 } else { 1000 },
                 };
                 SystemResult::Ok(ContractResult::Ok(to_json_binary(&cfg).unwrap()))
@@ -2180,6 +2181,7 @@ mod vault_binding_tests {
         assert!(execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), bind("correctvault")).is_err());
         assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("wrongvault")).is_err());
         assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("wrongfee")).is_err());
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("wrongrecipient")).is_err());
         execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("correctvault")).unwrap();
         assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("correctvault")).is_err());
         let result: Option<cosmwasm_std::Addr> = from_json(query(deps.as_ref(), env, QueryMsg::GetJackpotVault {}).unwrap()).unwrap();
