@@ -34,6 +34,23 @@ async function draw() {
   }
   await send({ start_draw: {} });
 }
+// Harvest and conversion are independent transactions. A failed Eris
+// conversion never rolls back a successful staking reward collection.
+async function harvest() {
+  if (CHAIN_ID !== 'pisco-1') return;
+  const vault = await query({ get_jackpot_vault: {} });
+  if (!vault) return;
+  await send({ harvest_rewards: {} });
+}
+async function convert() {
+  if (CHAIN_ID !== 'pisco-1') return;
+  const vault = await query({ get_jackpot_vault: {} });
+  if (!vault) return;
+  const reserve = await query({ get_reward_reserve: {} });
+  if (BigInt(reserve) === 0n) return;
+  // No token, recipient, fee, or amount supplied by the keeper.
+  await send({ convert_rewards: {} });
+}
 async function unstake() {
   const config = await query({ get_config: {} });
   if (BigInt(config.pending_unstake_uluna) === 0n) return;
@@ -46,7 +63,7 @@ async function unstake() {
 }
 let failed = false;
 try {
-  for (const task of [unstake, draw]) {
+  for (const task of [unstake, harvest, convert, draw]) {
     try { await task(); } catch (error) {
       console.error(task.name, 'failed; retry next run');
       failed = true;
