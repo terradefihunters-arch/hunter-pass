@@ -1,7 +1,6 @@
-//! Independent, TEST-ONLY CW20 custody boundary.
-//! Fixed 10% fee on principal reward hooks only; no prize payout or arbitrary transfer.
-//! Never send production assets.
-//! The real Eris adapter and audited draw settlement are intentionally absent.
+//! Independent ampLUNA custody and bounded payout development contract.
+//! Target: phoenix-1. Production deployment remains blocked pending audit.
+//! Fee on authenticated reward inflows only; no arbitrary withdrawal.
 use cosmwasm_std::{
     entry_point, from_json, to_json_binary, Addr, Binary, Deps, DepsMut, Env, MessageInfo,
     Response, StdError, StdResult, Uint128, WasmMsg,
@@ -36,6 +35,35 @@ pub struct Cw20ReceiveMsg {
 #[serde(rename_all = "snake_case")]
 pub enum ExecuteMsg {
     Receive(Cw20ReceiveMsg),
+    SyncDonations {},
+    ReserveDraw { week: u64, expected_pot: Uint128 },
+    SetWinners { week: u64, winner_count: u64 },
+    PayBatch { week: u64, winners: Vec<WinnerPayment> },
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WinnerPayment {
+    pub token_id: u64,
+    pub recipient: String,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct ReservedDraw {
+    week: u64,
+    pot: Uint128,
+    share: Option<Uint128>,
+    remaining: u64,
+    last_token_id: Option<u64>,
+}
+const ACCOUNTED: Item<Uint128> = Item::new("accounted_amp");
+const RESERVED: Item<ReservedDraw> = Item::new("reserved_draw");
+const LAST_DRAW: Item<u64> = Item::new("last_settled_draw");
+const MAX_PAYMENTS: usize = 25;
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PrincipalQuery { GetDrawStatus {} }
+#[derive(Deserialize)]
+struct PrincipalStatus {
+    next_draw_at: u64,
+    pending_draw: Option<serde::de::IgnoredAny>,
 }
 /// Explicit CW20 Send hook for irrevocable, fee-free ampLUNA donations.
 /// Empty hook remains reserved for the principal's converted staking rewards.
@@ -65,6 +93,9 @@ struct TokenBalance {
 pub struct JackpotBalanceResponse {
     pub amp_luna_balance: Uint128,
     pub token: Addr,
+    pub available_amp_luna: Uint128,
+    pub reserved_amp_luna: Uint128,
+    pub unallocated_amp_luna: Uint128,
     pub settlement_enabled: bool,
 }
 const CONFIG: Item<VaultConfig> = Item::new("vault_config");
@@ -85,10 +116,9 @@ fn reward_split(amount: Uint128) -> StdResult<(Uint128, Uint128)> {
 }
 
 fn ensure_test(env: &Env) -> StdResult<()> {
-    // Deliberate deny-by-default for real Terra mainnet. This module is
-    // not an audited settlement contract and has no withdrawal path.
-    if !matches!(env.block.chain_id.as_str(), "pisco-1" | "cosmos-testnet-14002" | "hunter-pass-local") {
-        return Err(StdError::generic_err("Development vault: unsupported chain."));
+    // Target chain is Phoenix-1; no production funds before review.
+    if env.block.chain_id != "hunter-pass-local" {
+        return Err(StdError::generic_err("Phoenix-1 vault: local mock execution only until audited release."));
     }
     Ok(())
 }
@@ -130,27 +160,136 @@ pub fn instantiate(deps: DepsMut, env: Env, info: MessageInfo, msg: InstantiateM
     // Confirm the configured token supports the CW20 balance query.
     token_balance(deps.as_ref(), &env, &cfg)?;
     CONFIG.save(deps.storage, &cfg)?;
+    ACCOUNTED.save(deps.storage, &Uint128::zero())?;
+    LAST_DRAW.save(deps.storage, &0)?;
     cw2::set_contract_version(deps.storage, "crates.io:hunter-pass-jackpot-dev", env!("CARGO_PKG_VERSION"))?;
     Ok(Response::new().add_attribute("action", "instantiate_dev_jackpot"))
 }
 
+fn inflows_open(deps: Deps, env: &Env, cfg: &VaultConfig) -> StdResult<()> {
+    let status: PrincipalStatus = deps.querier.query_wasm_smart(cfg.principal_contract.clone(), &PrincipalQuery::GetDrawStatus {})?;
+    if status.pending_draw.is_some() || env.block.time.seconds() >= status.next_draw_at
+        || RESERVED.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Draw cutoff: jackpot inflows reopen after settlement."));
+    }
+    Ok(())
+}
+fn require_principal(info: &MessageInfo, cfg: &VaultConfig) -> StdResult<()> {
+    if info.sender != cfg.principal_contract {
+        return Err(StdError::generic_err("Only principal contract may authorize draw settlement."));
+    }
+    Ok(())
+}
+fn available_balance(deps: Deps, env: &Env, cfg: &VaultConfig) -> StdResult<(Uint128, Uint128)> {
+    let actual = token_balance(deps, env, cfg)?;
+    let accounted = ACCOUNTED.load(deps.storage)?;
+    if actual < accounted { return Err(StdError::generic_err("Vault balance below accounted funds.")); }
+    Ok((actual, accounted))
+}
+fn reserved_amount(reserved: &ReservedDraw) -> StdResult<Uint128> {
+    match reserved.share {
+        None => Ok(reserved.pot),
+        Some(share) => share.checked_mul(Uint128::from(reserved.remaining))
+            .map_err(|_| StdError::generic_err("Reserved amount overflow.")),
+    }
+}
 #[entry_point]
 pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
     ensure_test(&env)?;
     no_native_funds(&info)?;
     let cfg = CONFIG.load(deps.storage)?;
     match msg {
+        ExecuteMsg::SyncDonations {} => {
+            // Direct CW20 transfers cannot run hooks. Include their surplus
+            // only before the scheduled cutoff, never after the beacon is known.
+            inflows_open(deps.as_ref(), &env, &cfg)?;
+            let (actual, accounted) = available_balance(deps.as_ref(), &env, &cfg)?;
+            ACCOUNTED.save(deps.storage, &actual)?;
+            Ok(Response::new().add_attribute("action", "sync_donations")
+                .add_attribute("donated_amp", actual.checked_sub(accounted)?.to_string()))
+        }
+        ExecuteMsg::ReserveDraw { week, expected_pot } => {
+            require_principal(&info, &cfg)?;
+            if RESERVED.may_load(deps.storage)?.is_some() || week <= LAST_DRAW.load(deps.storage)? {
+                return Err(StdError::generic_err("Draw already reserved or settled."));
+            }
+            let (_, accounted) = available_balance(deps.as_ref(), &env, &cfg)?;
+            if expected_pot != accounted { return Err(StdError::generic_err("Jackpot snapshot mismatch.")); }
+            RESERVED.save(deps.storage, &ReservedDraw {
+                week, pot: accounted, share: None, remaining: 0, last_token_id: None,
+            })?;
+            Ok(Response::new().add_attribute("action", "reserve_draw").add_attribute("week", week.to_string()))
+        }
+        ExecuteMsg::SetWinners { week, winner_count } => {
+            require_principal(&info, &cfg)?;
+            let mut draw = RESERVED.load(deps.storage)?;
+            if draw.week != week || draw.share.is_some() {
+                return Err(StdError::generic_err("Wrong or already resolved draw."));
+            }
+            let share = if winner_count == 0 { Uint128::zero() } else {
+                draw.pot.checked_div(Uint128::from(winner_count))
+                    .map_err(|_| StdError::generic_err("Invalid winner count."))?
+            };
+            if share.is_zero() {
+                RESERVED.remove(deps.storage);
+                LAST_DRAW.save(deps.storage, &week)?;
+            } else {
+                draw.share = Some(share);
+                draw.remaining = winner_count;
+                RESERVED.save(deps.storage, &draw)?;
+            }
+            Ok(Response::new().add_attribute("action", "set_winners")
+                .add_attribute("share_amp", share.to_string()))
+        }
+        ExecuteMsg::PayBatch { week, winners } => {
+            require_principal(&info, &cfg)?;
+            let mut draw = RESERVED.load(deps.storage)?;
+            let share = draw.share.ok_or_else(|| StdError::generic_err("Draw has not been verified."))?;
+            if week != draw.week || winners.is_empty() || winners.len() > MAX_PAYMENTS
+                || winners.len() as u64 > draw.remaining {
+                return Err(StdError::generic_err("Invalid payout batch."));
+            }
+            let (_, mut accounted) = available_balance(deps.as_ref(), &env, &cfg)?;
+            let mut response = Response::new().add_attribute("action", "pay_batch").add_attribute("week", week.to_string());
+            for winner in winners {
+                if draw.last_token_id.map(|last| winner.token_id <= last).unwrap_or(winner.token_id == 0) {
+                    return Err(StdError::generic_err("Duplicate or out-of-order winner."));
+                }
+                let recipient = deps.api.addr_validate(&winner.recipient)?;
+                // A pass transferred to the vault itself cannot withdraw its
+                // prize; its share stays in the jackpot instead of self-transferring.
+                if recipient != env.contract.address {
+                    accounted = accounted.checked_sub(share)?;
+                    response = response.add_message(WasmMsg::Execute {
+                        contract_addr: cfg.amp_luna_token.to_string(),
+                        msg: to_json_binary(&TokenExecute::Transfer { recipient: recipient.to_string(), amount: share })?,
+                        funds: vec![],
+                    });
+                }
+                draw.last_token_id = Some(winner.token_id);
+                draw.remaining -= 1;
+                response = response.add_attribute("paid_token_id", winner.token_id.to_string());
+            }
+            ACCOUNTED.save(deps.storage, &accounted)?;
+            if draw.remaining == 0 {
+                RESERVED.remove(deps.storage);
+                LAST_DRAW.save(deps.storage, &week)?;
+            } else { RESERVED.save(deps.storage, &draw)?; }
+            Ok(response)
+        }
         ExecuteMsg::Receive(receive) => {
             if info.sender != cfg.amp_luna_token {
                 return Err(StdError::generic_err("Unexpected CW20 contract."));
             }
+            inflows_open(deps.as_ref(), &env, &cfg)?;
             let donor = deps.api.addr_validate(&receive.sender)?;
             if donor == env.contract.address || receive.amount.is_zero() {
                 return Err(StdError::generic_err("Invalid deposit."));
             }
             let balance = token_balance(deps.as_ref(), &env, &cfg)?;
-            if balance < receive.amount {
-                return Err(StdError::generic_err("Token balance below reported deposit."));
+            let old = ACCOUNTED.load(deps.storage)?;
+            if balance < old.checked_add(receive.amount)? {
+                return Err(StdError::generic_err("Token balance below accounted deposit."));
             }
             if !receive.msg.is_empty() {
                 match from_json::<ReceiveHook>(&receive.msg)? {
@@ -160,6 +299,7 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
                         if donor == cfg.principal_contract {
                             return Err(StdError::generic_err("Principal must use the reward hook."));
                         }
+                        ACCOUNTED.save(deps.storage, &old.checked_add(receive.amount)?)?;
                         return Ok(Response::new()
                             .add_attribute("action", "donate_jackpot")
                             .add_attribute("donor", donor.as_str())
@@ -177,6 +317,7 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             // Existing balance, direct CW20 Transfer donations and token
             // exchange-rate appreciation are never included in the fee base.
             let (jackpot, fee) = reward_split(receive.amount)?;
+            ACCOUNTED.save(deps.storage, &old.checked_add(jackpot)?)?;
             let expected_after_fee = balance.checked_sub(fee)
                 .map_err(|_| StdError::generic_err("Insufficient reward balance."))?;
             let mut response = Response::new()
@@ -207,11 +348,18 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     let cfg = CONFIG.load(deps.storage)?;
     match msg {
         QueryMsg::Config {} => to_json_binary(&cfg),
-        QueryMsg::JackpotBalance {} => to_json_binary(&JackpotBalanceResponse {
-            amp_luna_balance: token_balance(deps, &env, &cfg)?,
-            token: cfg.amp_luna_token,
-            settlement_enabled: false,
-        }),
+        QueryMsg::JackpotBalance {} => {
+            let (actual, accounted) = available_balance(deps, &env, &cfg)?;
+            let reserved = RESERVED.may_load(deps.storage)?.as_ref().map(reserved_amount).transpose()?.unwrap_or_default();
+            to_json_binary(&JackpotBalanceResponse {
+                amp_luna_balance: actual,
+                token: cfg.amp_luna_token,
+                available_amp_luna: accounted.checked_sub(reserved)?,
+                reserved_amp_luna: reserved,
+                unallocated_amp_luna: actual.checked_sub(accounted)?,
+                settlement_enabled: true,
+            })
+        },
     }
 }
 
@@ -243,6 +391,8 @@ mod tests {
                 SystemResult::Ok(ContractResult::Ok(to_json_binary(&TokenBalance {
                     balance: Uint128::new(250_000_000),
                 }).unwrap())),
+            WasmQuery::Smart { contract_addr, .. } if contract_addr == "principal" =>
+                SystemResult::Ok(ContractResult::Ok(Binary::from(br#"{"next_draw_at":9999999999,"pending_draw":null}"#.to_vec()))),
             _ => panic!("Unexpected token query"),
         });
         let msg = InstantiateMsg { principal_contract: "principal".into(), amp_luna_token: "amplunatest".into(), protocol_fee_recipient: PROTOCOL_FEE_RECIPIENT.into() };
@@ -276,7 +426,8 @@ mod tests {
         // No fake debit is made in the vault's query response.
         let result: JackpotBalanceResponse = from_json(query(deps.as_ref(), env, QueryMsg::JackpotBalance {}).unwrap()).unwrap();
         assert_eq!(result.amp_luna_balance, Uint128::new(250_000_000));
-        assert!(!result.settlement_enabled);
+        assert!(result.settlement_enabled);
+        assert_eq!(result.available_amp_luna, Uint128::new(9));
         let mut donation_env = mock_env();
         donation_env.block.chain_id = "hunter-pass-local".into();
         let donate = |sender: &str, amount: u128| ExecuteMsg::Receive(Cw20ReceiveMsg {
