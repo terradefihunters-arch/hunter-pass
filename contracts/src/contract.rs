@@ -31,35 +31,15 @@ const UNSTAKE_BATCH_SPACING_SECS: u64 = 3 * 86_400;
 const DEFAULT_EXTRA_STAKE_SECS: u64 = 4 * 86_400;
 const TERRA_UNBONDING_SECS: u64 = 21 * 86_400;
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
-// Immutable calendar policy: Sunday 20:00 Berlin/Paris civil time.
-// EU seasonal rule: last Sunday of March through last Sunday of October.
-// Sunday evening is never an ambiguous or nonexistent local time.
+// Immutable worldwide calendar: Sunday 18:00 UTC, no daylight-saving adjustment.
+// Mint and transfers pause Sunday 16:00–22:00 UTC, and while a draw is unresolved.
 const DAY_SECS: u64 = 86_400;
+const DRAW_HOUR_UTC: u64 = 18;
 const MINT_CLOSE_BEFORE_SECS: u64 = 2 * 3_600;
 const MINT_CLOSE_AFTER_SECS: u64 = 4 * 3_600;
 
-fn leap_year(y: u64) -> bool {
-    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
-}
-
 fn sunday_evening_draw(day: u64) -> u64 {
-    // Gregorian 400-year cycles have exactly 146097 days.
-    let cycles = day / 146_097;
-    let mut year = 1970 + cycles * 400;
-    let mut remaining = day % 146_097;
-    loop {
-        let length = if leap_year(year) { 366 } else { 365 };
-        if remaining < length { break; }
-        remaining -= length;
-        year += 1;
-    }
-    let january = day - remaining;
-    let leap = if leap_year(year) { 1 } else { 0 };
-    let march31 = january + 89 + leap;
-    let october31 = january + 303 + leap;
-    let last_sunday = |d: u64| d - (d + 4) % 7;
-    let summer = day >= last_sunday(march31) && day < last_sunday(october31);
-    day * DAY_SECS + (if summer { 18 } else { 19 }) * 3_600
+    day * DAY_SECS + DRAW_HOUR_UTC * 3_600
 }
 
 fn next_sunday_draw(now: u64) -> StdResult<u64> {
@@ -88,7 +68,7 @@ fn sunday_mint_closed(now: u64) -> bool {
 
 fn ensure_entries_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()> {
     if pending || now >= next_draw_at || sunday_mint_closed(now) {
-        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 18:00 to Monday 00:00 Central European local time, or while a draw is unresolved."));
+        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 16:00 to 22:00 UTC, or while a draw is unresolved."));
     }
     Ok(())
 }
@@ -1993,20 +1973,21 @@ mod fixed_sunday_schedule_tests {
     use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
     use cosmwasm_std::{coins, Timestamp};
 
-    const DRAW: u64 = 1799002800;
+    const DRAW: u64 = 1798999200; // 2027-01-03 18:00 UTC
 
     #[test]
-    fn european_dst_boundaries() {
-        let spring_before = 1805655600u64;
+    fn utc_schedule_is_constant_across_seasons() {
+        let spring_before = 1805652000u64;
         let spring_after = 1806256800u64;
         let autumn_before = 1824400800u64;
-        let autumn_after = 1825009200u64;
+        let autumn_after = 1825005600u64;
         assert_eq!(next_sunday_draw(spring_before).unwrap(), spring_after);
         assert_eq!(next_sunday_draw(autumn_before).unwrap(), autumn_after);
-        assert_eq!(spring_after - spring_before, 167 * 3600);
-        assert_eq!(autumn_after - autumn_before, 169 * 3600);
+        assert_eq!(spring_after - spring_before, 168 * 3600);
+        assert_eq!(autumn_after - autumn_before, 168 * 3600);
         for draw in [spring_before, spring_after, autumn_before, autumn_after] {
             assert!(is_scheduled_draw(draw));
+            assert_eq!(draw % DAY_SECS, 18 * 3600);
             assert!(sunday_mint_closed(draw - 7200));
             assert!(!sunday_mint_closed(draw + 14400));
         }
@@ -2017,7 +1998,8 @@ mod fixed_sunday_schedule_tests {
         for i in 0..52 {
             let draw = sunday_evening_draw(DRAW / DAY_SECS + i * 7);
             assert_eq!(next_sunday_draw(draw - 1).unwrap(), draw);
-            assert_eq!(next_sunday_draw(draw).unwrap(), sunday_evening_draw(draw / DAY_SECS + 7));
+            assert_eq!(next_sunday_draw(draw).unwrap(), draw + DRAW_INTERVAL_SECS);
+            assert_eq!(draw % DAY_SECS, 18 * 3600);
             assert!(ensure_entries_open(draw - 7201, draw, false).is_ok());
             assert!(ensure_entries_open(draw - 7200, draw, false).is_err());
             assert!(ensure_entries_open(draw + 14399, next_sunday_draw(draw).unwrap(), false).is_err());
