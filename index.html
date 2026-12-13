@@ -112,6 +112,7 @@
   </style>
 </head>
 <body class="min-h-screen flex flex-col antialiased selection:bg-amber-500/30 selection:text-amber-200">
+  <div role="status" class="w-full border-b border-amber-500/25 bg-amber-950/35 px-3 py-2 text-center text-[11px] sm:text-xs text-amber-200">Prototype preview: wallet connections, balances, winners and transactions are simulated. No real on-chain mint or redemption is connected.</div>
 
   <!-- Toast Notifications Container -->
   <div id="toast-container" class="fixed bottom-4 right-4 left-4 sm:left-auto z-50 flex flex-col gap-2 sm:max-w-sm w-auto sm:w-full pointer-events-none"></div>
@@ -139,11 +140,11 @@
           </li>
           <li class="flex items-start gap-3">
             <span class="w-1.5 h-1.5 rounded-full bg-amber-400 mt-1.5 shrink-0"></span>
-            <span>You can request an exit at any time by burning your Pass. 900 LUNA becomes claimable after the 28-day exit period; 100 LUNA remains in the pool.</span>
+            <span>You can request an exit by burning your Pass. 900 LUNA is scheduled for return approximately 25–28 days later (4–7 days until batched unstaking plus 21 days of Terra unbonding). Automation delays or slashing may affect timing or amount; 100 LUNA remains staked.</span>
           </li>
           <li class="flex items-start gap-3">
             <span class="w-1.5 h-1.5 rounded-full bg-amber-400 mt-1.5 shrink-0"></span>
-            <span>During the 28-day exit period (7 days extra staking + 21 days unbonding), LUNA market price may fluctuate.</span>
+            <span>During the exit period, Terra staking and slashing risks apply. The 25–28-day window is an estimate, not a guaranteed deadline.</span>
           </li>
           <li class="flex items-start gap-3">
             <span class="w-1.5 h-1.5 rounded-full bg-amber-400 mt-1.5 shrink-0"></span>
@@ -402,12 +403,12 @@
           </div>
         </div>
 
-        <!-- 28-Day Redemption Queue (Claim Matured 900 LUNA) -->
+        <!-- Estimated 25–28-Day Redemption Queue (Demo only) -->
         <div id="redemption-card" class="hidden bg-cardDark gold-border rounded-2xl p-4 sm:p-5 shadow-luxury space-y-3.5">
           <div class="flex items-center justify-between gap-2">
             <div>
-              <h2 class="font-display font-bold text-sm sm:text-base text-white tracking-wide">28-Day Redemption Queue (900 LUNA)</h2>
-              <p class="text-[11px] text-zinc-400">7 Days Extra Stake + 21 Days Unbonding</p>
+              <h2 class="font-display font-bold text-sm sm:text-base text-white tracking-wide">Estimated 25–28-Day Redemption Queue (900 LUNA)</h2>
+              <p class="text-[11px] text-zinc-400">4–7 Days Until Batch Unstake + 21 Days Unbonding</p>
             </div>
             <span class="font-mono text-xs text-emerald-400 shrink-0">900 LUNA</span>
           </div>
@@ -711,8 +712,8 @@
             const isMatured = item.daysElapsed >= item.totalDays;
             const pct = Math.max(4, Math.min(100, Math.round((item.daysElapsed / item.totalDays) * 100)));
             const statusLine = isMatured
-              ? 'Day 28 / 28 Completed • Ready to Claim 900 LUNA'
-              : `Day ${item.daysElapsed} / ${item.totalDays} • Auto-unstakes on Day 7 (+21d unbonding)`;
+              ? 'Demo Day 28 / 28 Completed • Ready to Claim 900 LUNA'
+              : `Demo Day ${item.daysElapsed} / ${item.totalDays} • Exit batches every 3 days (4–7d before unstake, then 21d)`;
 
             return `
               <div class="bg-[#090A0F] border border-zinc-800/90 rounded-xl p-3.5 space-y-2.5">
@@ -812,7 +813,7 @@
       renderMetricsAndOdds();
       renderWalletAndPasses();
 
-      showToast(`Hunter Pass #${formatId(passId)} burned! Day 1/28: 7-day extra stake started.`);
+      showToast(`Demo: Hunter Pass #${formatId(passId)} burned. Exit is estimated 25–28 days with on-time batches.`);
     }
 
     function claimMaturedRedemption(passId) {
@@ -823,7 +824,7 @@
         target.daysElapsed = target.totalDays;
         target.unstakeTriggered = true;
         renderWalletAndPasses();
-        showToast(`Hunter Pass #${formatId(passId)} reached Day 28/28 (Day 7 unstake ran automatically). Click Claim 900 LUNA.`);
+        showToast(`Demo: Hunter Pass #${formatId(passId)} reached Day 28/28. Actual chain exit requires completed unbonding.`);
         return;
       }
 
