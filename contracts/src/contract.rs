@@ -2494,3 +2494,53 @@ mod immutable_admin_tests {
         assert!(migrate(deps.as_mut(),env,msg).is_err());
     }
 }
+
+#[cfg(test)]
+mod experimental_vdf_timeout_tests {
+    use super::*;
+    use cosmwasm_std::testing::{mock_dependencies, mock_info, mock_env};
+    use cosmwasm_std::Timestamp;
+
+    #[test]
+    fn timeout_keeps_jackpot_and_never_retries_same_week() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "hunter-pass-local".into();
+        let scheduled = 1798999200u64;
+        env.block.time = Timestamp::from_seconds(scheduled - 10000);
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: "validator".into(), denom: None, nft_name: None, nft_symbol: None,
+            base_token_uri: None, entry_deposit_uluna: None, exit_return_uluna: None,
+            extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let mut cfg = CONFIG.load(deps.as_ref().storage).unwrap();
+        cfg.next_draw_at = next_sunday_draw(scheduled).unwrap();
+        CONFIG.save(deps.as_mut().storage, &cfg).unwrap();
+        let pot = Uint128::new(123456);
+        ACCOUNTED_AMP.save(deps.as_mut().storage, &pot).unwrap();
+        DRAW_POT.save(deps.as_mut().storage, &pot).unwrap();
+        PENDING_DRAW.save(deps.as_mut().storage, &PendingDraw {
+            week: 1, target_round: env.block.height, started_at: scheduled,
+            balance_before_withdraw_uluna: Uint128::zero(),
+            withdrawn_staking_rewards_uluna: None, prize_uluna: None,
+        }).unwrap();
+        VDF_CHALLENGE.save(deps.as_mut().storage, &VdfChallenge {
+            week: 1, seed: Binary::from(vec![1;32]), steps: vdf::STEPS,
+            source_height: env.block.height, ready_height: env.block.height + VDF_MIN_BLOCKS,
+            expires_at: scheduled + VDF_DRAW_TIMEOUT_SECS,
+        }).unwrap();
+        env.block.time = Timestamp::from_seconds(scheduled + VDF_DRAW_TIMEOUT_SECS - 1);
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("anyone", &[]), ExecuteMsg::ExpireDraw {}).is_err());
+        env.block.time = Timestamp::from_seconds(scheduled + VDF_DRAW_TIMEOUT_SECS);
+        let res = execute(deps.as_mut(), env.clone(), mock_info("anyone", &[]), ExecuteMsg::ExpireDraw {}).unwrap();
+        assert!(res.messages.is_empty());
+        assert_eq!(ACCOUNTED_AMP.load(deps.as_ref().storage).unwrap(), pot);
+        assert!(PENDING_DRAW.may_load(deps.as_ref().storage).unwrap().is_none());
+        assert!(DRAW_POT.may_load(deps.as_ref().storage).unwrap().is_none());
+        assert!(VDF_CHALLENGE.may_load(deps.as_ref().storage).unwrap().is_none());
+        let cfg = CONFIG.load(deps.as_ref().storage).unwrap();
+        assert_eq!(cfg.current_week, 1);
+        assert_eq!(cfg.next_draw_at, next_sunday_draw(scheduled).unwrap());
+        assert!(execute(deps.as_mut(), env, mock_info("anyone", &[]), ExecuteMsg::StartDraw {}).is_err());
+    }
+}
