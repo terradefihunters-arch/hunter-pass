@@ -17,8 +17,8 @@ const CONTRACT_NAME: &str = "crates.io:hunter-pass";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Varsayilan Miktarlar (1 LUNA = 1,000,000 uluna)
-pub const DEFAULT_ENTRY_DEPOSIT_ULUNA: u128 = 1_000_000_000; // 1,000 LUNA giris
-pub const DEFAULT_EXIT_RETURN_ULUNA: u128 = 900_000_000;     // 900 LUNA cikista iade (100 LUNA havuzda kalir)
+pub const DEFAULT_ENTRY_DEPOSIT_ULUNA: u128 = 100_000_000; // 100 LUNA
+pub const DEFAULT_EXIT_RETURN_ULUNA: u128 = 90_000_000; // 90 LUNA; 10 retained
 
 // SubMsg Reply ID
 const REPLY_REWARD_WITHDRAW_ID: u64 = 7;
@@ -374,6 +374,20 @@ fn canonical_numbers(mut numbers: [u8; 6]) -> StdResult<[u8; 6]> {
     }
     Ok(numbers)
 }
+fn fixed_terms(entry: Uint128, exit: Uint128) -> StdResult<()> {
+    if entry != Uint128::new(DEFAULT_ENTRY_DEPOSIT_ULUNA)
+        || exit != Uint128::new(DEFAULT_EXIT_RETURN_ULUNA) {
+        return Err(StdError::generic_err("Hunter Pass requires 100 LUNA mint and 90 LUNA nominal redemption."));
+    }
+    Ok(())
+}
+// Incomplete development contract must never accept new mainnet deposits.
+fn ensure_development_chain(env: &Env) -> StdResult<()> {
+    if env.block.chain_id == "phoenix-1" || env.block.chain_id == "columbus-5" {
+        return Err(StdError::generic_err("Development build: mainnet funding disabled pending audited settlement."));
+    }
+    Ok(())
+}
 fn nft_contract() -> HunterPassNft {
     Cw721ContractBase::default()
 }
@@ -385,6 +399,7 @@ pub fn instantiate(
     info: MessageInfo,
     msg: InstantiateMsg,
 ) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
     let admin = match msg.admin {
@@ -400,11 +415,7 @@ pub fn instantiate(
         .exit_return_uluna
         .unwrap_or_else(|| Uint128::new(DEFAULT_EXIT_RETURN_ULUNA));
 
-    if exit_return > entry_deposit || entry_deposit.is_zero() {
-        return Err(StdError::generic_err(
-            "exit_return_uluna, entry_deposit_uluna degerinden buyuk olamaz.",
-        ));
-    }
+    fixed_terms(entry_deposit, exit_return)?;
 
     if msg.extra_stake_secs.unwrap_or(DEFAULT_EXTRA_STAKE_SECS) != DEFAULT_EXTRA_STAKE_SECS
         || msg.unbonding_secs.unwrap_or(TERRA_UNBONDING_SECS) != TERRA_UNBONDING_SECS
@@ -547,6 +558,7 @@ fn execute_cw721_action(
 
 /// 1. MINT PASS: Giris tutarini alir, validatore stake eder, NFT mint eder ve vadesi dolan 7. gun unstake'leri tetikler
 fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u8; 6]) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
     let numbers = canonical_numbers(numbers)?;
     let mut config = CONFIG.load(deps.storage)?;
     ensure_entries_open(env.block.time.seconds(), config.next_draw_at,
@@ -628,6 +640,7 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u
 
 /// Irrevocable donation: no NFT, no redemption, only staking yield enters rewards.
 fn execute_donate_and_stake(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
     let mut config = CONFIG.load(deps.storage)?;
     if info.funds.len() != 1 || info.funds[0].denom != config.denom || info.funds[0].amount.is_zero() {
         return Err(StdError::generic_err("Donate a positive amount of the staking denomination."));
@@ -885,7 +898,9 @@ fn execute_process_due_unstakes(
     env: Env,
     limit: Option<u32>,
 ) -> StdResult<Response> {
-    let max_items = limit.unwrap_or(25).min(50) as usize;
+    // A caller cannot consume a three-day slot with a deliberately tiny batch.
+    let _ = limit;
+    let max_items = 50usize;
     let (msg, amount, count) =
         collect_due_unstake_messages(deps.storage, env.block.time.seconds(), max_items)?;
 
@@ -926,7 +941,7 @@ fn execute_claim_redemption(
 
     let now = env.block.time.seconds();
     if !entry.unstaked_triggered {
-        return Err(StdError::generic_err("The 900-LUNA undelegation has not started."));
+        return Err(StdError::generic_err("The nominal redemption undelegation has not started."));
     }
     if now < entry.unlocks_at {
         return Err(StdError::generic_err(format!(
@@ -1113,75 +1128,6 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
     }
 }
 
-fn execute_resolve_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult<Response> {
-    let pending = PENDING_DRAW.load(deps.storage)?;
-
-    let key_bytes = hex::decode(DRAND_QUICKNET_PUBLIC_KEY_HEX)
-        .map_err(|_| StdError::generic_err("Invalid configured drand public key."))?;
-    let public_key: [u8; 96] = key_bytes.try_into()
-        .map_err(|_| StdError::generic_err("Drand public key must be 96 bytes."))?;
-    let verifier = G2PubkeyRfc::from_fixed(public_key)
-        .map_err(|err| StdError::generic_err(format!("Invalid drand key: {err}")))?;
-
-    let valid = verifier.verify(pending.target_round, b"", signature.as_slice())
-        .map_err(|err| StdError::generic_err(format!("Drand verification failed: {err}")))?;
-    if !valid {
-        return Err(StdError::generic_err("Signature does not match the stored drand round."));
-    }
-
-    let randomness = derive_randomness(signature.as_slice());
-    let config = CONFIG.load(deps.storage)?;
-    let index = uniform_index(randomness, config.active_nft_count as usize)?;
-    let winning_token_id = ACTIVE_BY_INDEX.load(deps.storage, index as u64)?;
-    let winner = nft_contract().tokens
-        .load(deps.storage, &winning_token_id.to_string())?
-        .owner
-        .to_string();
-
-    let mut config = config;
-    let prize_uluna = pending.prize_uluna
-        .ok_or_else(|| StdError::generic_err("Draw reward snapshot not recorded."))?;
-    let tracked_rewards = REWARD_POOL.may_load(deps.storage)?.unwrap_or_default();
-    if prize_uluna > tracked_rewards {
-        return Err(StdError::generic_err("Prize exceeds verified reward pool."));
-    }
-    let liquid_balance = deps.querier
-        .query_balance(&env.contract.address, &config.denom)?.amount;
-    if liquid_balance < tracked_rewards {
-        return Err(StdError::generic_err("Verified rewards are not fully funded."));
-    }
-    REWARD_POOL.save(deps.storage, &tracked_rewards.checked_sub(prize_uluna)
-        .map_err(|_| StdError::generic_err("Reward pool underflow."))?)?;
-
-    let record = DrawRecord {
-        week: pending.week,
-        winning_token_id,
-        winner: winner.clone(),
-        prize_uluna,
-        timestamp: env.block.time.seconds(),
-    };
-    DRAWS.save(deps.storage, pending.week, &record)?;
-    config.current_week = pending.week;
-    CONFIG.save(deps.storage, &config)?;
-    PENDING_DRAW.remove(deps.storage);
-
-    let mut response = Response::new()
-        .add_attribute("action", "draw_resolved")
-        .add_attribute("week", pending.week.to_string())
-        .add_attribute("drand_round", pending.target_round.to_string())
-        .add_attribute("winning_token_id", winning_token_id.to_string())
-        .add_attribute("winner", winner)
-        .add_attribute("prize_uluna", prize_uluna.to_string());
-
-    if !prize_uluna.is_zero() {
-        response = response.add_message(CosmosMsg::Bank(BankMsg::Send {
-            to_address: record.winner,
-            amount: vec![Coin { denom: config.denom, amount: prize_uluna }],
-        }));
-    }
-    Ok(response)
-}
-
 /// Avoid breaking per-Pass validator exit rights. Any future migration
 /// of an active delegated pool needs a separately audited multi-validator
 /// ledger and migration procedure.
@@ -1239,11 +1185,7 @@ fn execute_update_config(
     if let Some(ret) = exit_return_uluna {
         config.exit_return_uluna = ret;
     }
-    if config.exit_return_uluna > config.entry_deposit_uluna || config.entry_deposit_uluna.is_zero() {
-        return Err(StdError::generic_err(
-            "exit_return_uluna, entry_deposit_uluna degerinden buyuk olamaz.",
-        ));
-    }
+    fixed_terms(config.entry_deposit_uluna, config.exit_return_uluna)?;
     // Do not change the contract's exit promise after the first Pass
     // has been minted. On Terra mainnet the network unbonding is 21 days.
     if config.next_token_id > 1
@@ -1281,6 +1223,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
     if let Some(ret) = msg.new_exit_return_uluna {
         config.exit_return_uluna = ret;
     }
+    fixed_terms(config.entry_deposit_uluna, config.exit_return_uluna)?;
     if msg.new_extra_stake_secs.map(|v| v != config.extra_stake_secs).unwrap_or(false)
         || msg.new_unbonding_secs.map(|v| v != config.unbonding_secs).unwrap_or(false)
     {
@@ -1530,7 +1473,7 @@ mod tests {
         match &mint_res.messages[0].msg {
             CosmosMsg::Staking(StakingMsg::Delegate { validator, amount }) => {
                 assert_eq!(validator, VALIDATOR_1);
-                assert_eq!(amount.amount, Uint128::new(1_000_000_000));
+                assert_eq!(amount.amount, Uint128::new(100_000_000));
             }
             _ => panic!("Delegate mesaji bekleniyordu"),
         }
@@ -1546,7 +1489,7 @@ mod tests {
         let cfg: Config =
             from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetConfig {}).unwrap()).unwrap();
         assert_eq!(cfg.active_nft_count, 0);
-        assert_eq!(cfg.permanent_pool_uluna, Uint128::new(100_000_000));
+        assert_eq!(cfg.permanent_pool_uluna, Uint128::new(10_000_000));
 
         env.block.time = Timestamp::from_seconds(t0 + 7 * 86_400);
         let unstake_res = execute(
@@ -1561,13 +1504,13 @@ mod tests {
         match &unstake_res.messages[0].msg {
             CosmosMsg::Staking(StakingMsg::Undelegate { validator, amount }) => {
                 assert_eq!(validator, VALIDATOR_1);
-                assert_eq!(amount.amount, Uint128::new(900_000_000));
+                assert_eq!(amount.amount, Uint128::new(90_000_000));
             }
             _ => panic!("Undelegate mesaji bekleniyordu"),
         }
 
-        // Simulate the 900 LUNA matured unbonding transfer from staking module.
-        deps.querier.update_balance(env.contract.address.to_string(), coins(900_000_000, "uluna"));
+        // Simulate the 90 LUNA matured unbonding transfer from staking module.
+        deps.querier.update_balance(env.contract.address.to_string(), coins(90_000_000, "uluna"));
         env.block.time = Timestamp::from_seconds(t0 + 28 * 86_400);
         let claim_res = execute(
             deps.as_mut(),
@@ -1581,7 +1524,7 @@ mod tests {
         match &claim_res.messages[0].msg {
             CosmosMsg::Bank(BankMsg::Send { to_address, amount }) => {
                 assert_eq!(to_address, USER_1);
-                assert_eq!(amount[0].amount, Uint128::new(900_000_000));
+                assert_eq!(amount[0].amount, Uint128::new(90_000_000));
             }
             _ => panic!("BankMsg::Send bekleniyordu"),
         }
@@ -1706,7 +1649,7 @@ mod added_security_tests {
         assert_eq!(REDEMPTIONS.load(deps.as_ref().storage, 2).unwrap().unlocks_at,
             origin + 29 * 86_400);
 
-        // No same-day second batch despite another 900-LUNA exit.
+        // No same-day second batch despite another 90-LUNA exit.
         let empty = execute(deps.as_mut(), env, mock_info("bot", &[]),
             ExecuteMsg::ProcessDueUnstakes { limit: None }).unwrap();
         assert_eq!(empty.messages.len(), 0);
@@ -1726,10 +1669,10 @@ mod added_security_tests {
         config.active_nft_count = 1;
         CONFIG.save(deps.as_mut().storage, &config).unwrap();
 
-        // 900 LUNA has matured in the same bank, but verified reward is 35.
+        // 90 LUNA has matured in the same bank, but verified reward is 35.
         REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(35_000_000)).unwrap();
         deps.querier.update_balance(env.contract.address.to_string(),
-            coins(935_000_000, "uluna"));
+            coins(125_000_000, "uluna"));
         PENDING_DRAW.save(deps.as_mut().storage, &PendingDraw {
             week: 1, target_round: 123,
             started_at: env.block.time.seconds(),
@@ -1772,7 +1715,7 @@ mod added_security_tests {
         assert!(entry.unstaked_triggered);
 
         // Even if unrelated LUNA is sitting in the contract, no premature claim.
-        deps.querier.update_balance(env.contract.address.to_string(), coins(900_000_000, "uluna"));
+        deps.querier.update_balance(env.contract.address.to_string(), coins(90_000_000, "uluna"));
         env.block.time = Timestamp::from_seconds(origin + 28 * 86_400);
         assert!(execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
             ExecuteMsg::ClaimRedemption { token_id: 1 }).is_err());
@@ -1803,9 +1746,9 @@ mod added_security_tests {
                 ExecuteMsg::BurnPass { token_id }).unwrap();
         }
         let config = CONFIG.load(deps.as_ref().storage).unwrap();
-        assert_eq!(config.permanent_pool_uluna, Uint128::new(1_000_000_000));
-        assert_eq!(config.total_staked_uluna, Uint128::new(10_000_000_000));
-        assert_eq!(config.pending_unstake_uluna, Uint128::new(9_000_000_000));
+        assert_eq!(config.permanent_pool_uluna, Uint128::new(100_000_000));
+        assert_eq!(config.total_staked_uluna, Uint128::new(1_000_000_000));
+        assert_eq!(config.pending_unstake_uluna, Uint128::new(900_000_000));
 
         env.block.time = Timestamp::from_seconds(origin + 7 * 86_400);
         let response = execute(deps.as_mut(), env, mock_info("bot", &[]),
@@ -1813,13 +1756,13 @@ mod added_security_tests {
         assert_eq!(response.messages.len(), 1);
         match &response.messages[0].msg {
             CosmosMsg::Staking(StakingMsg::Undelegate { amount, .. }) =>
-                assert_eq!(amount.amount, Uint128::new(9_000_000_000)),
-            _ => panic!("Expected one batched 900 LUNA per Pass undelegation."),
+                assert_eq!(amount.amount, Uint128::new(900_000_000)),
+            _ => panic!("Expected one batched 90 LUNA per Pass undelegation."),
         }
         let config = CONFIG.load(deps.as_ref().storage).unwrap();
-        assert_eq!(config.total_staked_uluna, Uint128::new(1_000_000_000));
+        assert_eq!(config.total_staked_uluna, Uint128::new(100_000_000));
         assert_eq!(config.pending_unstake_uluna, Uint128::zero());
-        assert_eq!(config.pending_claim_uluna, Uint128::new(9_000_000_000));
+        assert_eq!(config.pending_claim_uluna, Uint128::new(900_000_000));
     }
 
     #[test]
@@ -1865,14 +1808,14 @@ mod added_security_tests {
         let env = mock_env();
         init(deps.as_mut(), env.clone());
         let mut config = CONFIG.load(deps.as_ref().storage).unwrap();
-        config.pending_claim_uluna = Uint128::new(900_000_000);
+        config.pending_claim_uluna = Uint128::new(90_000_000);
         CONFIG.save(deps.as_mut().storage, &config).unwrap();
         REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(100_000_000)).unwrap();
         REDEMPTIONS.save(deps.as_mut().storage, 1, &RedemptionEntry {
             token_id: 1,
             owner: USER_A.to_string(),
             validator: VALIDATOR.to_string(),
-            amount_uluna: Uint128::new(900_000_000),
+            amount_uluna: Uint128::new(90_000_000),
             started_at: 1,
             unstake_at: 2,
             unlocks_at: 3,
@@ -1880,15 +1823,15 @@ mod added_security_tests {
             claimed: false,
         }).unwrap();
 
-        deps.querier.update_balance(env.contract.address.to_string(), coins(900_000_000, "uluna"));
+        deps.querier.update_balance(env.contract.address.to_string(), coins(90_000_000, "uluna"));
         assert!(execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
             ExecuteMsg::ClaimRedemption { token_id: 1 }).is_err());
-        deps.querier.update_balance(env.contract.address.to_string(), coins(1_000_000_000, "uluna"));
+        deps.querier.update_balance(env.contract.address.to_string(), coins(190_000_000, "uluna"));
         let response = execute(deps.as_mut(), env, mock_info(USER_A, &[]),
             ExecuteMsg::ClaimRedemption { token_id: 1 }).unwrap();
         match &response.messages[0].msg {
             CosmosMsg::Bank(BankMsg::Send { amount, .. }) => {
-                assert_eq!(amount[0].amount, Uint128::new(900_000_000));
+                assert_eq!(amount[0].amount, Uint128::new(90_000_000));
             }
             _ => panic!("Claim must only use redeemed principal."),
         }
@@ -2045,5 +1988,18 @@ mod immutable_number_tests {
             ExecuteMsg::MintPass { numbers: [1,2,3,4,5,53] }).unwrap();
         assert_eq!(PASS_METADATA.load(deps.as_ref().storage, 2).unwrap().numbers, original.numbers);
         assert!(execute(deps.as_mut(), env, mock_info("bot", &[]), ExecuteMsg::StartDraw {}).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hunter_653_regression_tests {
+    use super::*;
+    #[test]
+    fn fixed_terms_and_mainnet_guard() {
+        assert!(fixed_terms(Uint128::new(100_000_000), Uint128::new(90_000_000)).is_ok());
+        assert!(fixed_terms(Uint128::new(1_000_000_000), Uint128::new(900_000_000)).is_err());
+        let mut env = cosmwasm_std::testing::mock_env();
+        env.block.chain_id = "phoenix-1".to_string();
+        assert!(ensure_development_chain(&env).is_err());
     }
 }
