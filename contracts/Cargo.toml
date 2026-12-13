@@ -27,6 +27,8 @@ cw2 = "1.1.2"
 cw721 = "0.18.0"
 cw721-base = { version = "0.18.0", features = ["library"] }
 drand-verify = "0.6.2"
+sha2 = "=0.10.9"
+num-bigint = "=0.4.6"
 hex = "0.4.3"
 serde = { version = "1.0.197", default-features = false, features = ["derive"] }
 
