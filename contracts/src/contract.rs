@@ -290,6 +290,7 @@ pub enum QueryMsg {
     AllActiveTokens { start_after: Option<u64>, limit: Option<u32> },
     GetRedemption { token_id: u64 },
     GetUserRedemptions { owner: String },
+    GetUserRedemptionsPage { owner: String, start_after: Option<u64>, limit: Option<u32> },
     GetRecentDraws { limit: Option<u32> },
     GetPayoutStatus {},
     GetRecentNumberDraws { limit: Option<u32> },
@@ -309,6 +310,7 @@ pub struct RedemptionResponse {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UserRedemptionsResponse {
     pub redemptions: Vec<RedemptionResponse>,
+    pub next_cursor: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -318,6 +320,10 @@ pub struct DrawsResponse {
 
 // Depolama Alanlari
 pub const CONFIG: Item<Config> = Item::new("config");
+// Only instances created with this exact storage layout may use compatible migration.
+const STORAGE_LAYOUT: Item<u32> = Item::new("principal_storage_layout");
+const LAYOUT_VERSION: u32 = 1;
+const OWNER_EXITS: Map<(&str, u64), ()> = Map::new("owner_unclaimed_exits");
 const JACKPOT_VAULT: Item<cosmwasm_std::Addr> = Item::new("jackpot_vault_address");
 const MATCHING_NFTS: Map<(u64, u64), ()> = Map::new("matching_nfts_653");
 const DRAW_POT: Item<Uint128> = Item::new("draw_pot_amp");
@@ -568,6 +574,7 @@ pub fn instantiate(
 
     CONFIG.save(deps.storage, &config)?;
     REWARD_POOL.save(deps.storage, &Uint128::zero())?;
+    STORAGE_LAYOUT.save(deps.storage, &LAYOUT_VERSION)?;
     NEXT_UNBONDING_BATCH.save(deps.storage, &1)?;
     MATURED_PRINCIPAL.save(deps.storage, &Uint128::zero())?;
 
@@ -939,6 +946,7 @@ fn execute_burn_pass(
         claimed: false,
     };
     REDEMPTIONS.save(deps.storage, token_id, &entry)?;
+    OWNER_EXITS.save(deps.storage, (entry.owner.as_str(), token_id), &())?;
     DUE_EXITS.save(deps.storage, (unstake_at, token_id), &())?;
 
     config.active_nft_count = config.active_nft_count.checked_sub(1)
@@ -1160,6 +1168,7 @@ fn execute_claim_redemption(
     token_id: u64,
 ) -> StdResult<Response> {
     let mut config = CONFIG.load(deps.storage)?;
+    if !info.funds.is_empty() { return Err(StdError::generic_err("Redemption accepts no attached funds.")); }
     let mut entry = REDEMPTIONS
         .may_load(deps.storage, token_id)?
         .ok_or_else(|| StdError::generic_err("Bu Pass icin cikis kaydi bulunamadi."))?;
@@ -1212,6 +1221,7 @@ fn execute_claim_redemption(
         .map_err(|_| StdError::generic_err("Matured reserve underflow."))?)?;
     REDEMPTIONS.save(deps.storage, token_id, &entry)?;
 
+    OWNER_EXITS.remove(deps.storage, (entry.owner.as_str(), token_id));
     config.pending_claim_uluna = config.pending_claim_uluna
         .checked_sub(entry.amount_uluna)
         .map_err(|_| StdError::generic_err("Pending claim accounting underflow."))?;
@@ -1643,66 +1653,38 @@ fn execute_update_config(
 /// 8. MIGRATE: Mevcut sozlesme adresini ve tum NFT/LUNA verilerini koruyarak kodu gunceller
 #[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
 pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> {
-    set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
-    let mut config = CONFIG.load(deps.storage)?;
-    // No implicit migration of historical positions into the new indexes.
-    if config.next_token_id != 1 || !config.total_staked_uluna.is_zero()
-        || !config.pending_unstake_uluna.is_zero() || !config.pending_claim_uluna.is_zero()
-        || !config.permanent_pool_uluna.is_zero() || PENDING_DRAW.may_load(deps.storage)?.is_some()
-        || !REWARD_POOL.may_load(deps.storage)?.unwrap_or_default().is_zero() {
-        return Err(StdError::generic_err("Nonempty legacy pool requires audited migration."));
-    }
     ensure_development_chain(&env)?;
-    MATURED_PRINCIPAL.save(deps.storage, &Uint128::zero())?;
-    if let Some(deposit) = msg.new_entry_deposit_uluna {
-        config.entry_deposit_uluna = deposit;
+    if STORAGE_LAYOUT.may_load(deps.storage)? != Some(LAYOUT_VERSION) {
+        return Err(StdError::generic_err("Unknown storage layout: separately audited migration required."));
     }
-    if let Some(ret) = msg.new_exit_return_uluna {
-        config.exit_return_uluna = ret;
+    if PENDING_DRAW.may_load(deps.storage)?.is_some()
+        || PAYOUT.may_load(deps.storage)?.is_some()
+        || ERIS_CONVERSION.may_load(deps.storage)?.is_some()
+        || REWARD_WITHDRAWAL.may_load(deps.storage)?.is_some()
+        || STAKE_MUTATION.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Cannot migrate while settlement or conversion is in flight."));
+    }
+    let config = CONFIG.load(deps.storage)?;
+    if msg.new_entry_deposit_uluna.map(|v| v != config.entry_deposit_uluna).unwrap_or(false)
+        || msg.new_exit_return_uluna.map(|v| v != config.exit_return_uluna).unwrap_or(false)
+        || msg.new_extra_stake_secs.map(|v| v != config.extra_stake_secs).unwrap_or(false)
+        || msg.new_unbonding_secs.map(|v| v != config.unbonding_secs).unwrap_or(false)
+        || msg.new_validator.as_ref().map(|v| v != &config.validator).unwrap_or(false)
+        || msg.new_next_draw_at.is_some() {
+        return Err(StdError::generic_err("Compatible migration cannot change protocol terms, validator or draw schedule."));
     }
     fixed_terms(config.entry_deposit_uluna, config.exit_return_uluna)?;
-    if msg.new_extra_stake_secs.map(|v| v != config.extra_stake_secs).unwrap_or(false)
-        || msg.new_unbonding_secs.map(|v| v != config.unbonding_secs).unwrap_or(false)
-    {
-        return Err(StdError::generic_err("Migration cannot rewrite existing exit deadlines."));
+    if config.denom != "uluna" || !is_scheduled_draw(config.next_draw_at) {
+        return Err(StdError::generic_err("Invalid stored configuration."));
     }
-    if let Some(val) = msg.new_validator {
-        let updated = deps.api.addr_validate(&val)?.to_string();
-        if updated != config.validator && (
-            !config.total_staked_uluna.is_zero()
-            || !config.pending_unstake_uluna.is_zero()
-            || !config.pending_claim_uluna.is_zero()
-            || !config.permanent_pool_uluna.is_zero()
-        ) {
-            return Err(StdError::generic_err("Cannot migrate validator while Pass funds exist."));
-        }
-        config.validator = updated;
+    let expected_bonded = config.entry_deposit_uluna.checked_mul(Uint128::from(config.active_nft_count))?
+        .checked_add(config.permanent_pool_uluna)?.checked_add(config.pending_unstake_uluna)?;
+    if expected_bonded != config.total_staked_uluna || MATURED_PRINCIPAL.load(deps.storage)? > config.pending_claim_uluna {
+        return Err(StdError::generic_err("Principal ledger invariant failed."));
     }
-    // Legacy NFTs lack permanent numbers: do not fabricate them during migration.
-    if config.next_token_id > 1 && PASS_METADATA.may_load(deps.storage, 1)?.is_none() {
-        return Err(StdError::generic_err("Legacy NFTs require a separately reviewed migration; numbers cannot be assigned retroactively."));
-    }
-    // Never let migration select a different beacon round for an active pool.
-    if msg.new_next_draw_at.is_some() {
-        return Err(StdError::generic_err("The fixed Sunday draw schedule cannot be overridden."));
-    }
-    if !is_scheduled_draw(config.next_draw_at) {
-        if config.active_nft_count != 0
-            || !config.total_staked_uluna.is_zero()
-            || !config.pending_unstake_uluna.is_zero()
-            || !config.pending_claim_uluna.is_zero()
-            || PENDING_DRAW.may_load(deps.storage)?.is_some()
-            || !REWARD_POOL.may_load(deps.storage)?.unwrap_or_default().is_zero()
-        {
-            return Err(StdError::generic_err("Legacy active pools require a separately reviewed schedule migration."));
-        }
-        config.next_draw_at = next_sunday_draw(env.block.time.seconds())?;
-    }
-
-    CONFIG.save(deps.storage, &config)?;
-    Ok(Response::new()
-        .add_attribute("action", "migrate")
-        .add_attribute("version", CONTRACT_VERSION))
+    // No balance, liability, counter, NFT, vault address or draw state is reset.
+    set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    Ok(Response::new().add_attribute("action", "compatible_migration").add_attribute("version", CONTRACT_VERSION))
 }
 
 #[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
@@ -1765,16 +1747,10 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&build_redemption_response(entry, env.block.time.seconds()))
         }
         QueryMsg::GetUserRedemptions { owner } => {
-            let owner = deps.api.addr_validate(&owner)?.to_string();
-            let now = env.block.time.seconds();
-            let mut list = Vec::new();
-            for item in REDEMPTIONS.range(deps.storage, None, None, Order::Ascending) {
-                let (_id, entry) = item?;
-                if entry.owner == owner && !entry.claimed {
-                    list.push(build_redemption_response(Some(entry), now));
-                }
-            }
-            to_json_binary(&UserRedemptionsResponse { redemptions: list })
+            query_owner_exits(deps, env.block.time.seconds(), owner, None, 50)
+        }
+        QueryMsg::GetUserRedemptionsPage { owner, start_after, limit } => {
+            query_owner_exits(deps, env.block.time.seconds(), owner, start_after, limit.unwrap_or(20).clamp(1, 50))
         }
         QueryMsg::GetPayoutStatus {} => to_json_binary(&PAYOUT.may_load(deps.storage)?),
         QueryMsg::GetRecentNumberDraws { limit } => {
@@ -1802,6 +1778,24 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             })
         }
     }
+}
+
+fn query_owner_exits(deps: Deps, now: u64, owner: String, start_after: Option<u64>, limit: u32) -> StdResult<Binary> {
+    let owner = deps.api.addr_validate(&owner)?;
+    let ids = OWNER_EXITS.prefix(owner.as_str()).keys(deps.storage, start_after.map(cw_storage_plus::Bound::exclusive), None, Order::Ascending)
+        .take(limit as usize + 1).collect::<StdResult<Vec<u64>>>()?;
+    let has_more = ids.len() > limit as usize;
+    let mut list = Vec::new();
+    let mut cursor = None;
+    for id in ids.into_iter().take(limit as usize) {
+        let entry = REDEMPTIONS.load(deps.storage, id)?;
+        if entry.owner != owner.as_str() || entry.claimed {
+            return Err(StdError::generic_err("Owner redemption index mismatch."));
+        }
+        list.push(build_redemption_response(Some(entry), now));
+        cursor = Some(id);
+    }
+    to_json_binary(&UserRedemptionsResponse { redemptions: list, next_cursor: if has_more { cursor } else { None } })
 }
 
 fn build_redemption_response(entry: Option<RedemptionEntry>, now: u64) -> RedemptionResponse {
