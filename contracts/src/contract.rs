@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 
 const CONTRACT_NAME: &str = "crates.io:hunter-pass";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
+// Explicitly blocked production release. Never flip before independent audit,
+// chain verification, integrated transaction tests and an approved deployment.
+pub const MAINNET_RELEASE_ENABLED: bool = false;
 
 // Varsayilan Miktarlar (1 LUNA = 1,000,000 uluna)
 pub const DEFAULT_ENTRY_DEPOSIT_ULUNA: u128 = 100_000_000; // 100 LUNA
@@ -415,7 +418,8 @@ fn ensure_eris_chain(env: &Env) -> StdResult<()> {
     // The target is phoenix-1, but the development build never accepts
     // production funds. Run mock-chain unit tests with the real addresses.
     ensure_development_chain(env)?;
-    if env.block.chain_id != "hunter-pass-local" {
+    if env.block.chain_id != "hunter-pass-local"
+        && !(env.block.chain_id == "phoenix-1" && MAINNET_RELEASE_ENABLED) {
         return Err(StdError::generic_err("Phoenix-1 adapter: local mock execution only until audited release."));
     }
     Ok(())
@@ -493,10 +497,11 @@ fn fixed_terms(entry: Uint128, exit: Uint128) -> StdResult<()> {
 }
 // Incomplete development contract must never accept new mainnet deposits.
 fn ensure_development_chain(env: &Env) -> StdResult<()> {
-    if env.block.chain_id == "phoenix-1" || env.block.chain_id == "columbus-5" {
-        return Err(StdError::generic_err("Development build: mainnet funding disabled pending audited settlement."));
+    match env.block.chain_id.as_str() {
+        "hunter-pass-local" | "cosmos-testnet-14002" => Ok(()),
+        "phoenix-1" if MAINNET_RELEASE_ENABLED => Ok(()),
+        _ => Err(StdError::generic_err("Development build: unsupported chain or unaudited mainnet release.")),
     }
-    Ok(())
 }
 fn nft_contract() -> HunterPassNft {
     Cw721ContractBase::default()
@@ -510,6 +515,9 @@ pub fn instantiate(
     msg: InstantiateMsg,
 ) -> StdResult<Response> {
     ensure_development_chain(&env)?;
+    if !info.funds.is_empty() || msg.denom.as_deref().unwrap_or("uluna") != "uluna" {
+        return Err(StdError::generic_err("Instantiate requires uluna configuration and no funds."));
+    }
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
     let admin = match msg.admin {
@@ -589,6 +597,7 @@ pub fn execute(
     info: MessageInfo,
     msg: ExecuteMsg,
 ) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
     // No external callbacks may change accounting while a conversion is in flight.
     if ERIS_CONVERSION.may_load(deps.storage)?.is_some() {
         return Err(StdError::generic_err("Reward conversion in progress."));
@@ -1441,6 +1450,7 @@ fn split_jackpot(pot: Uint128, winners: u64) -> StdResult<(Uint128, Uint128)> {
 /// recorded as a prize merely because it sits in the contract balance.
 #[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
 pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
     let config = CONFIG.load(deps.storage)?;
     let current_balance = deps.querier
         .query_balance(&env.contract.address, &config.denom)?.amount;
