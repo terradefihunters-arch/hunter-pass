@@ -28,6 +28,37 @@ const UNSTAKE_BATCH_SPACING_SECS: u64 = 3 * 86_400;
 const DEFAULT_EXTRA_STAKE_SECS: u64 = 4 * 86_400;
 const TERRA_UNBONDING_SECS: u64 = 21 * 86_400;
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
+// Unix epoch was Thursday. First Sunday 17:00 UTC = Sunday 20:00 UTC+3.
+const SUNDAY_DRAW_PHASE_SECS: u64 = 3 * 86_400 + 17 * 3_600;
+const MINT_CLOSE_BEFORE_SECS: u64 = 2 * 3_600;
+const MINT_CLOSE_AFTER_SECS: u64 = 4 * 3_600;
+
+fn next_sunday_draw(now: u64) -> StdResult<u64> {
+    let phase = now % DRAW_INTERVAL_SECS;
+    let until = (SUNDAY_DRAW_PHASE_SECS + DRAW_INTERVAL_SECS - phase) % DRAW_INTERVAL_SECS;
+    now.checked_add(if until == 0 { DRAW_INTERVAL_SECS } else { until })
+        .ok_or_else(|| StdError::generic_err("Draw timestamp overflow."))
+}
+
+fn sunday_mint_closed(now: u64) -> bool {
+    let phase = now % DRAW_INTERVAL_SECS;
+    phase >= SUNDAY_DRAW_PHASE_SECS - MINT_CLOSE_BEFORE_SECS
+        && phase < SUNDAY_DRAW_PHASE_SECS + MINT_CLOSE_AFTER_SECS
+}
+
+fn ensure_entries_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()> {
+    if pending || now >= next_draw_at || sunday_mint_closed(now) {
+        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 18:00 to Monday 00:00 UTC+3, or while a draw is unresolved."));
+    }
+    Ok(())
+}
+
+fn ensure_burn_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()> {
+    if pending || now >= next_draw_at {
+        return Err(StdError::generic_err("Resolve the scheduled draw before burning a Pass."));
+    }
+    Ok(())
+}
 const DRAND_DELAY_SECS: u64 = 120;
 const DRAND_PERIOD_SECS: u64 = 3;
 const DRAND_GENESIS_TIME: u64 = 1_692_803_367;
@@ -324,7 +355,7 @@ pub fn instantiate(
         pending_unstake_uluna: Uint128::zero(),
         pending_claim_uluna: Uint128::zero(),
         current_week: 0,
-        next_draw_at: env.block.time.seconds().saturating_add(DRAW_INTERVAL_SECS),
+        next_draw_at: next_sunday_draw(env.block.time.seconds())?,
     };
 
     CONFIG.save(deps.storage, &config)?;
@@ -417,10 +448,10 @@ fn execute_cw721_action(
     msg: Cw721BaseExecuteMsg<Cw721Extension, Empty>,
     block_during_draw: bool,
 ) -> StdResult<Response> {
-    if block_during_draw && PENDING_DRAW.may_load(deps.storage)?.is_some() {
-        return Err(StdError::generic_err(
-            "NFT transferi cekilis sonuclanana kadar gecici olarak kilitlidir.",
-        ));
+    if block_during_draw {
+        let config = CONFIG.load(deps.storage)?;
+        ensure_entries_open(env.block.time.seconds(), config.next_draw_at,
+            PENDING_DRAW.may_load(deps.storage)?.is_some())?;
     }
     nft_contract()
         .execute(deps, env, info, msg)
@@ -429,10 +460,9 @@ fn execute_cw721_action(
 
 /// 1. MINT PASS: Giris tutarini alir, validatore stake eder, NFT mint eder ve vadesi dolan 7. gun unstake'leri tetikler
 fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
-    if PENDING_DRAW.may_load(deps.storage)?.is_some() {
-        return Err(StdError::generic_err("Cekilis sonuclanana kadar yeni Pass basilamaz."));
-    }
     let mut config = CONFIG.load(deps.storage)?;
+    ensure_entries_open(env.block.time.seconds(), config.next_draw_at,
+        PENDING_DRAW.may_load(deps.storage)?.is_some())?;
 
     if info.funds.len() != 1
         || info.funds[0].denom != config.denom
@@ -521,11 +551,9 @@ fn execute_burn_pass(
     info: MessageInfo,
     token_id: u64,
 ) -> StdResult<Response> {
-    if PENDING_DRAW.may_load(deps.storage)?.is_some() {
-        return Err(StdError::generic_err("Cekilis sonuclanana kadar Pass yakilamaz."));
-    }
-
     let mut config = CONFIG.load(deps.storage)?;
+    ensure_burn_open(env.block.time.seconds(), config.next_draw_at,
+        PENDING_DRAW.may_load(deps.storage)?.is_some())?;
     let token = nft_contract().tokens.load(deps.storage, &token_id.to_string())?;
     if token.owner != info.sender {
         return Err(StdError::generic_err("Yalnizca Pass'in mevcut sahibi burn yapabilir."));
@@ -851,15 +879,25 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     if now < config.next_draw_at {
         return Err(StdError::generic_err("The weekly draw is not yet due."));
     }
-    if config.active_nft_count == 0 {
-        return Err(StdError::generic_err("At least one active Pass is required."));
+    let scheduled = config.next_draw_at;
+    if scheduled % DRAW_INTERVAL_SECS != SUNDAY_DRAW_PHASE_SECS {
+        return Err(StdError::generic_err("Invalid weekly draw schedule."));
     }
-
-    let target_round = drand_round_for_timestamp(now.checked_add(DRAND_DELAY_SECS)
-        .ok_or_else(|| StdError::generic_err("Drand target timestamp overflow."))?)?;
     let week = config.current_week.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Draw week overflow."))?;
-    config.next_draw_at = now.saturating_add(DRAW_INTERVAL_SECS);
+    config.next_draw_at = scheduled.checked_add(DRAW_INTERVAL_SECS)
+        .ok_or_else(|| StdError::generic_err("Draw timestamp overflow."))?;
+    if config.active_nft_count == 0 {
+        // No eligible NFT; do not pay or consume any reserved rewards.
+        config.current_week = week;
+        CONFIG.save(deps.storage, &config)?;
+        return Ok(Response::new().add_attribute("action", "skip_empty_draw")
+            .add_attribute("week", week.to_string()));
+    }
+
+    // Fixed beacon round from the scheduled Sunday, not the keeper's arrival time.
+    let target_round = drand_round_for_timestamp(scheduled.checked_add(DRAND_DELAY_SECS)
+        .ok_or_else(|| StdError::generic_err("Drand target timestamp overflow."))?)?;
     PENDING_DRAW.save(deps.storage, &PendingDraw {
         week,
         target_round,
@@ -1157,11 +1195,21 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
         }
         config.validator = updated;
     }
-    if let Some(next_draw_at) = msg.new_next_draw_at {
-        config.next_draw_at = next_draw_at;
+    // Never let migration select a different beacon round for an active pool.
+    if msg.new_next_draw_at.is_some() {
+        return Err(StdError::generic_err("The fixed Sunday draw schedule cannot be overridden."));
     }
-    if config.next_draw_at == 0 {
-        config.next_draw_at = env.block.time.seconds().saturating_add(DRAW_INTERVAL_SECS);
+    if config.next_draw_at % DRAW_INTERVAL_SECS != SUNDAY_DRAW_PHASE_SECS {
+        if config.active_nft_count != 0
+            || !config.total_staked_uluna.is_zero()
+            || !config.pending_unstake_uluna.is_zero()
+            || !config.pending_claim_uluna.is_zero()
+            || PENDING_DRAW.may_load(deps.storage)?.is_some()
+            || !REWARD_POOL.may_load(deps.storage)?.unwrap_or_default().is_zero()
+        {
+            return Err(StdError::generic_err("Legacy active pools require a separately reviewed schedule migration."));
+        }
+        config.next_draw_at = next_sunday_draw(env.block.time.seconds())?;
     }
 
     CONFIG.save(deps.storage, &config)?;
@@ -1758,5 +1806,57 @@ mod added_security_tests {
             "b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92"
         ).unwrap();
         assert!(verifier.verify(123, b"", &signature).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod fixed_sunday_schedule_tests {
+    use super::*;
+    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
+    use cosmwasm_std::{coins, Timestamp};
+
+    const DRAW: u64 = 1_800_000_000 / DRAW_INTERVAL_SECS * DRAW_INTERVAL_SECS + SUNDAY_DRAW_PHASE_SECS;
+
+    #[test]
+    fn calendar_boundaries_repeat_without_drift() {
+        for i in 0..52 {
+            let draw = DRAW + i * DRAW_INTERVAL_SECS;
+            assert_eq!(next_sunday_draw(draw - 1).unwrap(), draw);
+            assert_eq!(next_sunday_draw(draw).unwrap(), draw + DRAW_INTERVAL_SECS);
+            assert!(ensure_entries_open(draw - 7201, draw, false).is_ok());
+            assert!(ensure_entries_open(draw - 7200, draw, false).is_err());
+            assert!(ensure_entries_open(draw + 14399, draw + DRAW_INTERVAL_SECS, false).is_err());
+            assert!(ensure_entries_open(draw + 14400, draw + DRAW_INTERVAL_SECS, false).is_ok());
+            assert!(ensure_entries_open(draw + 14400, draw + DRAW_INTERVAL_SECS, true).is_err());
+            assert!(ensure_entries_open(draw + 14400, draw, false).is_err());
+            assert!(ensure_burn_open(draw - 1, draw, false).is_ok());
+            assert!(ensure_burn_open(draw, draw, false).is_err());
+            assert!(ensure_burn_open(draw + 1, draw + DRAW_INTERVAL_SECS, true).is_err());
+        }
+    }
+
+    #[test]
+    fn contract_rejects_mint_and_transfer_at_cutoff_and_skips_empty_draw() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.time = Timestamp::from_seconds(DRAW - 7201);
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
+            nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
+            exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let mint_funds = coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna");
+        env.block.time = Timestamp::from_seconds(DRAW - 7200);
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).is_err());
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &[]), ExecuteMsg::TransferNft {
+            recipient: "bob".to_string(), token_id: "1".to_string(),
+        }).unwrap_err().to_string().contains("closed"));
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), ExecuteMsg::StartDraw {}).is_err());
+        env.block.time = Timestamp::from_seconds(DRAW);
+        execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), ExecuteMsg::StartDraw {}).unwrap();
+        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().next_draw_at, DRAW + DRAW_INTERVAL_SECS);
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).is_err());
+        env.block.time = Timestamp::from_seconds(DRAW + 14400);
+        execute(deps.as_mut(), env, mock_info("alice", &mint_funds), ExecuteMsg::MintPass {}).unwrap();
     }
 }
