@@ -24,6 +24,9 @@ pub const DEFAULT_EXIT_RETURN_ULUNA: u128 = 900_000_000;     // 900 LUNA cikista
 const REPLY_REWARD_WITHDRAW_ID: u64 = 7;
 const REPLY_STAKING_MUTATION_ID: u64 = 8;
 const MAX_UNBONDING_BATCHES: usize = 7;
+const UNSTAKE_BATCH_SPACING_SECS: u64 = 3 * 86_400;
+const DEFAULT_EXTRA_STAKE_SECS: u64 = 4 * 86_400;
+const TERRA_UNBONDING_SECS: u64 = 21 * 86_400;
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 const DRAND_DELAY_SECS: u64 = 120;
 const DRAND_PERIOD_SECS: u64 = 3;
@@ -43,9 +46,9 @@ pub struct Config {
     pub entry_deposit_uluna: Uint128,
     /// Cikis iadesi (Varsayilan: 900 LUNA = 900_000_000 uluna; farki kalici havuzda kalir)
     pub exit_return_uluna: Uint128,
-    /// Ilk ek stake suresi (Mainnet: 604800 sn = 7 gun | Hizli test: 60 sn)
+    /// Burn'den en erken unstake'e: 4 gun (batch bekleyisi en fazla 3 gun, bot calisirsa).
     pub extra_stake_secs: u64,
-    /// Unbonding suresi (Mainnet: 1814400 sn = 21 gun | Hizli test: 60 sn)
+    /// Terra zincirinin unbonding suresi 21 gun; bot gecikmeleri zamani uzatabilir.
     pub unbonding_secs: u64,
     pub next_token_id: u64,
     pub active_nft_count: u64,
@@ -149,9 +152,9 @@ pub struct InstantiateMsg {
     pub entry_deposit_uluna: Option<Uint128>,
     /// Varsayilan: 900000000 (900 LUNA). Test icin 900000 (0.9 LUNA) verebilirsin.
     pub exit_return_uluna: Option<Uint128>,
-    /// Varsayilan: 604800 (7 gun). Hizli test icin 60 verebilirsin.
+    /// Varsayilan: 345600 (4 gun); 3-gunluk batch ritmiyle hedef 25-28 gun.
     pub extra_stake_secs: Option<u64>,
-    /// Varsayilan: 1814400 (21 gun). Hizli test icin 60 verebilirsin.
+    /// Varsayilan: 1814400 (21 gun); Terra zincirinin unbonding suresi.
     pub unbonding_secs: Option<u64>,
 }
 
@@ -253,6 +256,8 @@ pub const STAKE_MUTATION: Item<StakeMutationContext> = Item::new("stake_mutation
 /// One unbonding operation (not one entry per Pass) per batch, with a conservative 7-slot cap.
 pub const UNBONDING_BATCHES: Map<u64, u64> = Map::new("unbonding_batches_v2");
 pub const NEXT_UNBONDING_BATCH: Item<u64> = Item::new("next_unbonding_batch_v2");
+/// Space unbondings at least three days apart so seven slots cover 21 days.
+pub const LAST_UNSTAKE_BATCH_AT: Item<u64> = Item::new("last_unstake_batch_at_v2");
 /// O(1) draw selection; ACTIVE_TOKENS is retained for public pagination.
 pub const ACTIVE_BY_INDEX: Map<u64, u64> = Map::new("active_by_index_v2");
 pub const INDEX_BY_ACTIVE: Map<u64, u64> = Map::new("index_by_active_v2");
@@ -290,6 +295,14 @@ pub fn instantiate(
         ));
     }
 
+    if msg.extra_stake_secs.unwrap_or(DEFAULT_EXTRA_STAKE_SECS) != DEFAULT_EXTRA_STAKE_SECS
+        || msg.unbonding_secs.unwrap_or(TERRA_UNBONDING_SECS) != TERRA_UNBONDING_SECS
+    {
+        return Err(StdError::generic_err(
+            "Hunter Pass currently supports 4 days before batches plus Terra's 21-day unbonding.",
+        ));
+    }
+
     let config = Config {
         admin: admin.clone(),
         validator: validator.clone(),
@@ -301,8 +314,8 @@ pub fn instantiate(
         }),
         entry_deposit_uluna: entry_deposit,
         exit_return_uluna: exit_return,
-        extra_stake_secs: msg.extra_stake_secs.unwrap_or(7 * 24 * 60 * 60),
-        unbonding_secs: msg.unbonding_secs.unwrap_or(21 * 24 * 60 * 60),
+        extra_stake_secs: msg.extra_stake_secs.unwrap_or(DEFAULT_EXTRA_STAKE_SECS),
+        unbonding_secs: msg.unbonding_secs.unwrap_or(TERRA_UNBONDING_SECS),
         next_token_id: 1,
         active_nft_count: 0,
         total_staked_uluna: Uint128::zero(),
@@ -517,7 +530,9 @@ fn execute_burn_pass(
 
     let now = env.block.time.seconds();
     let unstake_at = now.saturating_add(config.extra_stake_secs);
-    let unlocks_at = unstake_at.saturating_add(config.unbonding_secs);
+    // Claimable time is unknown until the chain actually starts the
+    // unbonding. 4-day delay + up-to-3-day batching + 21-day unbonding.
+    let unlocks_at = 0;
     let return_amount = terms.exit_return_uluna;
     let pool_keep = terms.entry_deposit_uluna.saturating_sub(return_amount);
 
@@ -626,6 +641,13 @@ fn collect_due_unstake_messages(
     if max_items == 0 {
         return Ok((None, Uint128::zero(), 0));
     }
+    // Enforce a three-day batch cadence (conservative under Terra's
+    // seven outstanding unbonding-entry limit).
+    if let Some(last_at) = LAST_UNSTAKE_BATCH_AT.may_load(storage)? {
+        if now < last_at.saturating_add(UNSTAKE_BATCH_SPACING_SECS) {
+            return Ok((None, Uint128::zero(), 0));
+        }
+    }
     let mut config = CONFIG.load(storage)?;
 
     // Garbage-collect completed batches and conservatively observe the
@@ -694,6 +716,7 @@ fn collect_due_unstake_messages(
     NEXT_UNBONDING_BATCH.save(storage, &batch_id.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Batch counter overflow."))?)?;
     UNBONDING_BATCHES.save(storage, batch_id, &unlocks_at)?;
+    LAST_UNSTAKE_BATCH_AT.save(storage, &now)?;
     Ok((Some(CosmosMsg::Staking(StakingMsg::Undelegate {
         validator,
         amount: Coin { denom: config.denom, amount: total },
@@ -1056,10 +1079,24 @@ fn execute_update_config(
             "exit_return_uluna, entry_deposit_uluna degerinden buyuk olamaz.",
         ));
     }
+    // Do not change the contract's exit promise after the first Pass
+    // has been minted. On Terra mainnet the network unbonding is 21 days.
+    if config.next_token_id > 1
+        && (extra_stake_secs.map(|v| v != config.extra_stake_secs).unwrap_or(false)
+            || unbonding_secs.map(|v| v != config.unbonding_secs).unwrap_or(false))
+    {
+        return Err(StdError::generic_err("Exit schedule is locked after first mint."));
+    }
     if let Some(secs) = extra_stake_secs {
+        if secs != DEFAULT_EXTRA_STAKE_SECS {
+            return Err(StdError::generic_err("The supported 25-28 day schedule requires 4 days before batching."));
+        }
         config.extra_stake_secs = secs;
     }
     if let Some(secs) = unbonding_secs {
+        if secs != TERRA_UNBONDING_SECS {
+            return Err(StdError::generic_err("Terra unbonding must remain 21 days."));
+        }
         config.unbonding_secs = secs;
     }
 
@@ -1079,11 +1116,10 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
     if let Some(ret) = msg.new_exit_return_uluna {
         config.exit_return_uluna = ret;
     }
-    if let Some(secs) = msg.new_extra_stake_secs {
-        config.extra_stake_secs = secs;
-    }
-    if let Some(secs) = msg.new_unbonding_secs {
-        config.unbonding_secs = secs;
+    if msg.new_extra_stake_secs.map(|v| v != config.extra_stake_secs).unwrap_or(false)
+        || msg.new_unbonding_secs.map(|v| v != config.unbonding_secs).unwrap_or(false)
+    {
+        return Err(StdError::generic_err("Migration cannot rewrite existing exit deadlines."));
     }
     if let Some(val) = msg.new_validator {
         let updated = deps.api.addr_validate(&val)?.to_string();
@@ -1190,7 +1226,8 @@ fn build_redemption_response(entry: Option<RedemptionEntry>, now: u64) -> Redemp
             let expected_unlock = if e.unstaked_triggered {
                 e.unlocks_at
             } else {
-                e.unstake_at.saturating_add(21 * 86_400)
+                e.unstake_at.saturating_add(TERRA_UNBONDING_SECS)
+                    .saturating_add(UNSTAKE_BATCH_SPACING_SECS)
             };
             let seconds_remaining = expected_unlock.saturating_sub(now);
             let can_trigger_unstake = !e.unstaked_triggered && now >= e.unstake_at;
