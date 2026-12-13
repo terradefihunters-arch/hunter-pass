@@ -35,7 +35,20 @@ jobs:
           cargo tree -i base64ct
           cargo tree -i zeroize
 
-      # 3. CosmWasm sözleşmesini derle ve optimize et
+      # 3. Derleme öncesi birim testlerini çalıştır
+      - name: Run contract unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
+            --workdir /code \
+            --entrypoint cargo \
+            cosmwasm/optimizer:0.16.0 \
+            test --locked
+
+      # 4. CosmWasm sözleşmesini derle ve optimize et
       - name: Build and optimize hunter_pass.wasm
         shell: bash
         run: |
@@ -45,7 +58,7 @@ jobs:
             --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
             cosmwasm/optimizer:0.16.0
 
-      # 4. WASM dosyasının oluştuğunu kontrol et
+      # 5. WASM dosyasının oluştuğunu kontrol et
       - name: Verify WASM artifact
         shell: bash
         run: |
@@ -57,10 +70,27 @@ jobs:
 
           echo "Hunter Pass WASM successfully generated!"
 
-      # 5. WASM dosyasını GitHub'a yükle
+      # 6. WASM dosyasını GitHub'a yükle
       - name: Upload hunter_pass.wasm
         uses: actions/upload-artifact@v7
         with:
           name: hunter-pass-wasm
           path: contracts/artifacts/hunter_pass.wasm
+          if-no-files-found: error
+
+      - name: Package single contract and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-dev
+          cp contracts/artifacts/hunter_pass.wasm release-dev/hunter_pass.wasm
+          cd release-dev
+          sha256sum hunter_pass.wasm > SHA256SUMS
+          printf '%s\n' "Development build: single Hunter Pass contract; Phoenix-1 release disabled." > README.txt
+
+      - name: Upload single contract
+        uses: actions/upload-artifact@v7
+        with:
+          name: hunter-pass-single-contract-development
+          path: release-dev/
           if-no-files-found: error

@@ -1,36 +1,104 @@
-// Hunter Pass V2 — OFFLINE keeper planner, not a signing or broadcasting bot.
-// No network, secrets, wallet, recipient, amount, bank send, vault or admin interface.
-// Inputs are fictional readiness flags; real contract APIs are not implemented.
-// Run: node bot/bot.mjs
-// The production contract must enforce all scheduling, proof, accounting and authorization rules.
-function plan(s){
-  if(!s||Object.getPrototypeOf(s)!==Object.prototype)throw Error("Expected plain status object");
-  const flags=["harvestDue","conversionDue","unstakeDue","drawDue","drawPending","beaconReady"];
-  const keys=Object.keys(s);
-  if(keys.length!==flags.length||!flags.every(k=>Object.hasOwn(s,k)&&typeof s[k]==="boolean"))throw Error("Invalid status schema");
-  if(s.drawDue&&s.drawPending)throw Error("Conflicting draw state");
-  if(s.beaconReady&&!s.drawPending)throw Error("Unexpected beacon readiness");
-  // Return one action only. A future runner must re-query after each successful action.
-  if(s.drawPending)return s.beaconReady?["relay_fixed_beacon"]:[]; 
-  if(s.harvestDue)return ["collect_scheduled_rewards"];
-  if(s.conversionDue)return ["convert_reserved_rewards"];
-  if(s.drawDue)return ["start_scheduled_draw"];
-  if(s.unstakeDue)return ["process_due_unstakes"];
-  return [];
+import { DirectSecp256k1HdWallet } from '@cosmjs/proto-signing';
+import { SigningCosmWasmClient } from '@cosmjs/cosmwasm-stargate';
+import { GasPrice } from '@cosmjs/stargate';
+import { stringToPath } from '@cosmjs/crypto';
+
+const { RPC_URL, CONTRACT_ADDRESS, BOT_MNEMONIC, CHAIN_ID, GAS_PRICE } = process.env;
+if (![RPC_URL, CONTRACT_ADDRESS, BOT_MNEMONIC, CHAIN_ID, GAS_PRICE].every(Boolean)) {
+  throw new Error('Missing required environment settings');
 }
-function selfTest(){
- const base={harvestDue:false,conversionDue:false,unstakeDue:false,drawDue:false,drawPending:false,beaconReady:false};
- let n=0;const check=(v,m)=>{if(!v)throw Error(m);n++};
- const eq=(x,y)=>JSON.stringify(x)===JSON.stringify(y);
- check(eq(plan(base),[]),"idle");
- for(const [flag,op] of [["harvestDue","collect_scheduled_rewards"],["conversionDue","convert_reserved_rewards"],["drawDue","start_scheduled_draw"],["unstakeDue","process_due_unstakes"]])check(eq(plan({...base,[flag]:true}),[op]),flag);
- check(eq(plan({...base,drawPending:true}),[]),"pending waits");
- check(eq(plan({...base,drawPending:true,beaconReady:true,unstakeDue:true}),["relay_fixed_beacon"]),"fixed beacon");
- check(eq(plan({...base,drawDue:true,harvestDue:true,conversionDue:true}),["collect_scheduled_rewards"]),"collect first");
- for(const bad of [null,{}, {...base,recipient:"evil"}, {...base,amount:1}, {...base,admin:true},{...base,harvestDue:"true"},{...base,drawPending:true,drawDue:true},{...base,beaconReady:true}]){
-  let rejected=false;try{plan(bad)}catch{rejected=true}check(rejected,"must reject unexpected input");
- }
- return n;
+// Production target is Terra Phoenix-1. Do not sign or broadcast from
+// this development branch before audit and explicit release.
+const AUDITED_RELEASE = false;
+if (CHAIN_ID !== 'phoenix-1' || !AUDITED_RELEASE) {
+  throw new Error('Phoenix-1 keeper: production transactions disabled until audited release');
 }
-export {plan,selfTest};
-console.log("Offline keeper checks passed:",selfTest());
+const wallet = await DirectSecp256k1HdWallet.fromMnemonic(BOT_MNEMONIC, { prefix: 'terra', hdPaths: [stringToPath("m/44'/330'/0'/0/0")] });
+const [account] = await wallet.getAccounts();
+const client = await SigningCosmWasmClient.connectWithSigner(RPC_URL, wallet, {
+  gasPrice: GasPrice.fromString(GAS_PRICE)
+});
+if (await client.getChainId() !== CHAIN_ID) throw new Error('Wrong chain');
+const query = msg => client.queryContractSmart(CONTRACT_ADDRESS, msg);
+const mode = process.env.KEEPER_MODE || 'daily';
+if (!['daily','draw'].includes(mode)) throw new Error('Invalid keeper mode');
+const send = async msg => {
+  const result = await client.execute(account.address, CONTRACT_ADDRESS, msg, 'auto');
+  console.log(Object.keys(msg)[0], result.transactionHash);
+};
+// The keeper cannot select a round or recipients. It only relays the
+// signature for the exact on-chain round, and triggers bounded payouts.
+async function draw() {
+  let status = await query({ get_draw_status: {} });
+  const now = Date.parse((await client.getBlock()).header.time) / 1000;
+  if (!Number.isFinite(now)) throw new Error('Invalid chain block time');
+  if (!status.pending_draw && now >= Number(status.next_draw_at)) {
+    await send({ start_draw: {} });
+    status = await query({ get_draw_status: {} });
+  }
+  if (!status.pending_draw) return;
+  let payout = await query({ get_payout_status: {} });
+  if (!payout) {
+    const round = Number(status.pending_draw.target_round);
+    if (!Number.isSafeInteger(round) || round < 1) throw new Error('Invalid fixed round');
+    if (now < 1692803367 + (round - 1) * 3) return;
+    const response = await fetch('https://api.drand.sh/v2/beacons/quicknet/rounds/' + round, {
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!response.ok) throw new Error('Drand round unavailable');
+    const proof = await response.json();
+    if (Number(proof.round) !== round || !/^[0-9a-fA-F]{96}$/.test(proof.signature)) {
+      throw new Error('Invalid Quicknet response');
+    }
+    await send({ resolve_draw: { signature: Buffer.from(proof.signature, 'hex').toString('base64') } });
+    payout = await query({ get_payout_status: {} });
+  }
+  // Bounded work per run. Each successful batch is committed independently.
+  for (let i = 0; payout && i < 10; i++) {
+    await send({ process_payouts: {} });
+    payout = await query({ get_payout_status: {} });
+  }
+}
+// Harvest and conversion are independent transactions. A failed Eris
+// conversion never rolls back a successful staking reward collection.
+async function harvest() {
+  await send({ harvest_rewards: {} });
+}
+async function convert() {
+  const status = await query({ get_draw_status: {} });
+  const now = Date.parse((await client.getBlock()).header.time) / 1000;
+  if (status.pending_draw || now >= Number(status.next_draw_at)) return;
+  const reserve = await query({ get_reward_reserve: {} });
+  if (BigInt(reserve) === 0n) return;
+  // No token, recipient, fee, or amount supplied by the keeper.
+  await send({ convert_rewards: {} });
+}
+async function unstake() {
+  const config = await query({ get_config: {} });
+  if (BigInt(config.pending_unstake_uluna) === 0n) return;
+  const now = Date.parse((await client.getBlock()).header.time) / 1000;
+  const raw = await client.queryContractRaw(CONTRACT_ADDRESS, Buffer.from('last_unstake_batch_at_v2'));
+  if (raw && now < Number(JSON.parse(Buffer.from(raw).toString())) + 259200) return;
+  // Contract enforces eligibility, batch spacing and maximum batch size.
+  // If nothing is eligible, this call may be a paid no-op.
+  await send({ process_due_unstakes: { limit: 50 } });
+}
+async function syncDonations() {
+  const status = await query({ get_draw_status: {} });
+  const now = Date.parse((await client.getBlock()).header.time) / 1000;
+  if (status.pending_draw || now >= Number(status.next_draw_at)) return;
+  const balance = await query({jackpot_balance:{}});
+  if (balance.token !== 'terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct' || balance.protocol_fee_bps !== 1000 || balance.protocol_fee_recipient !== 'terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y') throw new Error('Contract identity mismatch');
+  if (BigInt(balance.unallocated_amp_luna) === 0n) return;
+  await send({sync_donations:{}});
+}
+let failed = false;
+try {
+  for (const task of (mode === 'draw' ? [draw] : [unstake, draw, harvest, convert, syncDonations])) {
+    try { await task(); } catch (error) {
+      console.error(task.name, 'failed; retry next run');
+      failed = true;
+    }
+  }
+} finally { client.disconnect(); }
+if (failed) process.exitCode = 1;
