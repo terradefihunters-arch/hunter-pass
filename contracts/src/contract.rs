@@ -1308,6 +1308,8 @@ mod tests {
             _ => panic!("Undelegate mesaji bekleniyordu"),
         }
 
+        // Simulate the 900 LUNA matured unbonding transfer from staking module.
+        deps.querier.update_balance(env.contract.address.to_string(), coins(900_000_000, "uluna"));
         env.block.time = Timestamp::from_seconds(t0 + 28 * 86_400);
         let claim_res = execute(
             deps.as_mut(),
@@ -1326,7 +1328,8 @@ mod tests {
             _ => panic!("BankMsg::Send bekleniyordu"),
         }
 
-        execute(
+        // Validator changes are blocked after permanent retained stake exists.
+        assert!(execute(
             deps.as_mut(),
             env,
             mock_info("admin", &[]),
@@ -1334,8 +1337,7 @@ mod tests {
                 new_validator: VALIDATOR_2.to_string(),
                 redelegate_uluna: Some(Uint128::new(100_000_000)),
             },
-        )
-        .unwrap();
+        ).is_err());
     }
 }
 
@@ -1405,6 +1407,155 @@ mod added_security_tests {
         let after = Uint128::new(2_125_000_000);
         let withdrawn_rewards = after.checked_sub(before).unwrap();
         assert_eq!(withdrawn_rewards, Uint128::new(125_000_000));
+    }
+
+
+    #[test]
+    fn delayed_bot_starts_real_21_day_unbonding_at_execution() {
+        use cosmwasm_std::{Timestamp, coins};
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        let origin = 1_700_000_000u64;
+        env.block.time = Timestamp::from_seconds(origin);
+        init(deps.as_mut(), env.clone());
+
+        execute(deps.as_mut(), env.clone(),
+            mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+            ExecuteMsg::MintPass {}).unwrap();
+        execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
+            ExecuteMsg::BurnPass { token_id: 1 }).unwrap();
+
+        // Bot runs five days late: exit maturity must also move five days.
+        env.block.time = Timestamp::from_seconds(origin + 12 * 86_400);
+        let result = execute(deps.as_mut(), env.clone(), mock_info("bot", &[]),
+            ExecuteMsg::ProcessDueUnstakes { limit: None }).unwrap();
+        assert_eq!(result.messages.len(), 1);
+        let entry = REDEMPTIONS.load(deps.as_ref().storage, 1).unwrap();
+        assert_eq!(entry.unlocks_at, origin + 33 * 86_400);
+        assert!(entry.unstaked_triggered);
+
+        // Even if unrelated LUNA is sitting in the contract, no premature claim.
+        deps.querier.update_balance(env.contract.address.to_string(), coins(900_000_000, "uluna"));
+        env.block.time = Timestamp::from_seconds(origin + 28 * 86_400);
+        assert!(execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
+            ExecuteMsg::ClaimRedemption { token_id: 1 }).is_err());
+
+        env.block.time = Timestamp::from_seconds(origin + 33 * 86_400);
+        let claim = execute(deps.as_mut(), env, mock_info(USER_A, &[]),
+            ExecuteMsg::ClaimRedemption { token_id: 1 }).unwrap();
+        assert_eq!(claim.messages.len(), 1);
+    }
+
+    #[test]
+    fn many_burns_batch_into_one_900_per_pass_unbond() {
+        use cosmwasm_std::{Timestamp, coins};
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        let origin = 1_700_000_000u64;
+        env.block.time = Timestamp::from_seconds(origin);
+        init(deps.as_mut(), env.clone());
+
+        for token_id in 1..=10 {
+            execute(deps.as_mut(), env.clone(),
+                mock_info(USER_A, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
+                ExecuteMsg::MintPass {}).unwrap();
+            assert_eq!(ACTIVE_BY_INDEX.load(deps.as_ref().storage, token_id-1).unwrap(), token_id);
+        }
+        for token_id in 1..=10 {
+            execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
+                ExecuteMsg::BurnPass { token_id }).unwrap();
+        }
+        let config = CONFIG.load(deps.as_ref().storage).unwrap();
+        assert_eq!(config.permanent_pool_uluna, Uint128::new(1_000_000_000));
+        assert_eq!(config.total_staked_uluna, Uint128::new(10_000_000_000));
+        assert_eq!(config.pending_unstake_uluna, Uint128::new(9_000_000_000));
+
+        env.block.time = Timestamp::from_seconds(origin + 7 * 86_400);
+        let response = execute(deps.as_mut(), env, mock_info("bot", &[]),
+            ExecuteMsg::ProcessDueUnstakes { limit: Some(50) }).unwrap();
+        assert_eq!(response.messages.len(), 1);
+        match &response.messages[0].msg {
+            CosmosMsg::Staking(StakingMsg::Undelegate { amount, .. }) =>
+                assert_eq!(amount.amount, Uint128::new(9_000_000_000)),
+            _ => panic!("Expected one batched 900 LUNA per Pass undelegation."),
+        }
+        let config = CONFIG.load(deps.as_ref().storage).unwrap();
+        assert_eq!(config.total_staked_uluna, Uint128::new(1_000_000_000));
+        assert_eq!(config.pending_unstake_uluna, Uint128::zero());
+        assert_eq!(config.pending_claim_uluna, Uint128::new(9_000_000_000));
+    }
+
+    #[test]
+    fn reward_replies_capture_only_distribution_and_staking_hook_income() {
+        use cosmwasm_std::{Reply, SubMsgResponse, SubMsgResult, coins};
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        init(deps.as_mut(), env.clone());
+
+        // The bank already contains 2,000 units of unrelated principal.
+        REWARD_WITHDRAWAL.save(deps.as_mut().storage, &RewardWithdrawalContext {
+            balance_before_uluna: Uint128::new(2_000),
+            mutation: Some(CosmosMsg::Staking(StakingMsg::Delegate {
+                validator: VALIDATOR.to_string(),
+                amount: Coin { denom: "uluna".to_string(), amount: Uint128::new(1_000) },
+            })),
+            mutation_spend_uluna: Uint128::new(1_000),
+            draw_week: None,
+        }).unwrap();
+        let good_reply = |id| Reply {
+            id,
+            result: SubMsgResult::Ok(SubMsgResponse { events: vec![], data: None }),
+        };
+        deps.querier.update_balance(env.contract.address.to_string(), coins(2_120, "uluna"));
+        let response = reply(deps.as_mut(), env.clone(), good_reply(REPLY_REWARD_WITHDRAW_ID)).unwrap();
+        assert_eq!(response.messages.len(), 1);
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(120));
+
+        // Delegate sends 1,000 principal out and staking's automatic hook adds 5 rewards.
+        deps.querier.update_balance(env.contract.address.to_string(), coins(1_125, "uluna"));
+        reply(deps.as_mut(), env.clone(), good_reply(REPLY_STAKING_MUTATION_ID)).unwrap();
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(125));
+
+        // Arbitrary LUNA deposits never become a reward without an authenticated reply.
+        deps.querier.update_balance(env.contract.address.to_string(), coins(50_000, "uluna"));
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(125));
+    }
+
+    #[test]
+    fn principal_claim_cannot_use_reserved_rewards() {
+        use cosmwasm_std::coins;
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        init(deps.as_mut(), env.clone());
+        let mut config = CONFIG.load(deps.as_ref().storage).unwrap();
+        config.pending_claim_uluna = Uint128::new(900_000_000);
+        CONFIG.save(deps.as_mut().storage, &config).unwrap();
+        REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(100_000_000)).unwrap();
+        REDEMPTIONS.save(deps.as_mut().storage, 1, &RedemptionEntry {
+            token_id: 1,
+            owner: USER_A.to_string(),
+            validator: VALIDATOR.to_string(),
+            amount_uluna: Uint128::new(900_000_000),
+            started_at: 1,
+            unstake_at: 2,
+            unlocks_at: 3,
+            unstaked_triggered: true,
+            claimed: false,
+        }).unwrap();
+
+        deps.querier.update_balance(env.contract.address.to_string(), coins(900_000_000, "uluna"));
+        assert!(execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
+            ExecuteMsg::ClaimRedemption { token_id: 1 }).is_err());
+        deps.querier.update_balance(env.contract.address.to_string(), coins(1_000_000_000, "uluna"));
+        let response = execute(deps.as_mut(), env, mock_info(USER_A, &[]),
+            ExecuteMsg::ClaimRedemption { token_id: 1 }).unwrap();
+        match &response.messages[0].msg {
+            CosmosMsg::Bank(BankMsg::Send { amount, .. }) => {
+                assert_eq!(amount[0].amount, Uint128::new(900_000_000));
+            }
+            _ => panic!("Claim must only use redeemed principal."),
+        }
+        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(100_000_000));
     }
 
     #[test]
