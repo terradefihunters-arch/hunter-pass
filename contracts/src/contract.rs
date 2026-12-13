@@ -28,11 +28,11 @@ const REPLY_REWARD_WITHDRAW_ID: u64 = 7;
 const REPLY_STAKING_MUTATION_ID: u64 = 8;
 const REPLY_ERIS_BOND_ID: u64 = 9;
 const REPLY_ERIS_FORWARD_ID: u64 = 10;
-// Published Eris testnet addresses from erisprotocol/contracts-terra README.
-// Their current on-chain availability has NOT been established. Fail closed
-// if the hub/token queries do not match; never use these on mainnet.
-const ERIS_TEST_HUB: &str = "terra1cgurv08h780ygh3a4l2tjtxndksywskxp4mypkazuuazqas5m8kqleeupz";
-const ERIS_TEST_TOKEN: &str = "terra1ucfhdxddqs37lkfpv5lze7lr73lf90jy7zcjppredcxc3v2pgakqppaflr";
+// Published Phoenix-1 Eris addresses from erisprotocol/contracts-terra README.
+// Live chain identity and deployment are not verified yet. Local mocks use
+// the identical addresses; production funding stays disabled.
+const ERIS_MAINNET_HUB: &str = "terra10788fkzah89xrdm27zkj5yvhj9x3494lxawzm5qq3vvxcqz2yzaqyd3enk";
+const ERIS_MAINNET_TOKEN: &str = "terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct";
 const MAX_UNBONDING_BATCHES: usize = 7;
 const UNSTAKE_BATCH_SPACING_SECS: u64 = 3 * 86_400;
 const DEFAULT_EXTRA_STAKE_SECS: u64 = 4 * 86_400;
@@ -366,20 +366,23 @@ struct AmpMinter { minter: String }
 #[serde(rename_all = "snake_case")]
 enum AmpExecute { Send { contract: String, amount: Uint128, msg: Binary } }
 fn amp_balance(deps: Deps, address: &cosmwasm_std::Addr) -> StdResult<Uint128> {
-    let b: AmpBalance = deps.querier.query_wasm_smart(ERIS_TEST_TOKEN,
+    let b: AmpBalance = deps.querier.query_wasm_smart(ERIS_MAINNET_TOKEN,
         &AmpQuery::Balance { address: address.to_string() })?;
     Ok(b.balance)
 }
-fn ensure_eris_test_chain(env: &Env) -> StdResult<()> {
-    if env.block.chain_id != "pisco-1" {
-        return Err(StdError::generic_err("Eris adapter is Pisco-testnet-only until independent verification."));
+fn ensure_eris_chain(env: &Env) -> StdResult<()> {
+    // The target is phoenix-1, but the development build never accepts
+    // production funds. Run mock-chain unit tests with the real addresses.
+    ensure_development_chain(env)?;
+    if env.block.chain_id != "hunter-pass-local" {
+        return Err(StdError::generic_err("Phoenix-1 adapter: local mock execution only until audited release."));
     }
     Ok(())
 }
 fn check_eris_pair(deps: Deps) -> StdResult<()> {
-    let hub: ErisConfigResponse = deps.querier.query_wasm_smart(ERIS_TEST_HUB, &ErisQuery::Config {})?;
-    let minter: Option<AmpMinter> = deps.querier.query_wasm_smart(ERIS_TEST_TOKEN, &AmpQuery::Minter {})?;
-    if hub.stake_token != ERIS_TEST_TOKEN || minter.map(|m| m.minter).as_deref() != Some(ERIS_TEST_HUB) {
+    let hub: ErisConfigResponse = deps.querier.query_wasm_smart(ERIS_MAINNET_HUB, &ErisQuery::Config {})?;
+    let minter: Option<AmpMinter> = deps.querier.query_wasm_smart(ERIS_MAINNET_TOKEN, &AmpQuery::Minter {})?;
+    if hub.stake_token != ERIS_MAINNET_TOKEN || minter.map(|m| m.minter).as_deref() != Some(ERIS_MAINNET_HUB) {
         return Err(StdError::generic_err("Eris hub/token identity mismatch."));
     }
     Ok(())
@@ -615,7 +618,7 @@ pub fn execute(
 
 /// Permissionless harvest; never accepts caller funds or a recipient.
 fn harvest_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
-    ensure_eris_test_chain(&env)?;
+    ensure_eris_chain(&env)?;
     if !info.funds.is_empty() { return Err(StdError::generic_err("Harvest accepts no funds.")); }
     let cfg = CONFIG.load(deps.storage)?;
     if cfg.denom != "uluna" { return Err(StdError::generic_err("Expected uluna.")); }
@@ -625,7 +628,7 @@ fn harvest_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
 /// Convert only previously verified staking rewards. The bank must cover
 /// every matured redemption in addition to the complete reward ledger.
 fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
-    ensure_eris_test_chain(&env)?;
+    ensure_eris_chain(&env)?;
     if !info.funds.is_empty() { return Err(StdError::generic_err("Conversion accepts no funds.")); }
     let cfg = CONFIG.load(deps.storage)?;
     if cfg.denom != "uluna" { return Err(StdError::generic_err("Expected uluna.")); }
@@ -633,7 +636,7 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
     if reward.is_zero() { return Ok(Response::new().add_attribute("action", "no_rewards_to_convert")); }
     let vault = JACKPOT_VAULT.load(deps.storage)?;
     let remote: VaultConfigResponse = deps.querier.query_wasm_smart(vault.clone(), &VaultQuery::Config {})?;
-    if remote.principal_contract != env.contract.address || remote.amp_luna_token.as_str() != ERIS_TEST_TOKEN
+    if remote.principal_contract != env.contract.address || remote.amp_luna_token.as_str() != ERIS_MAINNET_TOKEN
         || remote.protocol_fee_bps != 1000
         || remote.protocol_fee_recipient.as_str() != "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y" {
         return Err(StdError::generic_err("Vault identity, token or fee config mismatch."));
@@ -657,7 +660,7 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
     // A failed Bond or forwarding submessage aborts this entire transaction.
     Ok(Response::new().add_attribute("action", "convert_verified_rewards")
         .add_submessage(SubMsg::reply_on_success(WasmMsg::Execute {
-            contract_addr: ERIS_TEST_HUB.into(),
+            contract_addr: ERIS_MAINNET_HUB.into(),
             msg: to_json_binary(&ErisExecute::Bond { receiver: Some(env.contract.address.to_string()) })?,
             funds: vec![Coin { denom: "uluna".into(), amount: reward }],
         }, REPLY_ERIS_BOND_ID)))
@@ -678,9 +681,9 @@ fn bind_jackpot_vault(deps: DepsMut, env: Env, info: MessageInfo, vault: String)
         || vault == env.contract.address || remote.amp_luna_token == env.contract.address {
         return Err(StdError::generic_err("Vault is not configured for this principal contract."));
     }
-    if env.block.chain_id == "pisco-1" {
-        if remote.amp_luna_token.as_str() != ERIS_TEST_TOKEN {
-            return Err(StdError::generic_err("Expected published Eris testnet token."));
+    if env.block.chain_id == "phoenix-1" {
+        if remote.amp_luna_token.as_str() != ERIS_MAINNET_TOKEN {
+            return Err(StdError::generic_err("Expected published Eris mainnet token."));
         }
         check_eris_pair(deps.as_ref())?;
     }
@@ -1333,7 +1336,7 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
                 .add_attribute("reward_pool_uluna", pool.to_string()))
         }
         REPLY_ERIS_BOND_ID => {
-            ensure_eris_test_chain(&env)?;
+            ensure_eris_chain(&env)?;
             let mut ctx = ERIS_CONVERSION.load(deps.storage)?;
             if ctx.minted.is_some() || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
                 return Err(StdError::generic_err("Unexpected conversion state."));
@@ -1352,7 +1355,7 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
             // sends 10% to the protocol wallet; the remainder stays in jackpot.
             Ok(Response::new().add_attribute("minted_amp", minted.to_string())
                 .add_submessage(SubMsg::reply_on_success(WasmMsg::Execute {
-                    contract_addr: ERIS_TEST_TOKEN.into(),
+                    contract_addr: ERIS_MAINNET_TOKEN.into(),
                     msg: to_json_binary(&AmpExecute::Send {
                         contract: ctx.vault.to_string(), amount: minted, msg: Binary::default(),
                     })?,
@@ -1360,7 +1363,7 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
                 }, REPLY_ERIS_FORWARD_ID)))
         }
         REPLY_ERIS_FORWARD_ID => {
-            ensure_eris_test_chain(&env)?;
+            ensure_eris_chain(&env)?;
             let ctx = ERIS_CONVERSION.load(deps.storage)?;
             let minted = ctx.minted.ok_or_else(|| StdError::generic_err("Missing minted amount."))?;
             let fee = Uint128::new(minted.u128() / 10);
@@ -2358,7 +2361,7 @@ mod eris_adapter_tests {
     fn eris_reward_conversion_preserves_principal_and_verifies_fee_and_jackpot() {
         let mut deps = mock_dependencies();
         let mut env = mock_env();
-        env.block.chain_id = "pisco-1".into();
+        env.block.chain_id = "hunter-pass-local".into();
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
             admin: None, validator: "validator".into(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
@@ -2373,15 +2376,15 @@ mod eris_adapter_tests {
                 WasmQuery::Smart { contract_addr, .. } if contract_addr == "jackpotvault" =>
                     to_json_binary(&VaultConfigResponse {
                         principal_contract: principal_for_query.clone(),
-                        amp_luna_token: cosmwasm_std::Addr::unchecked(ERIS_TEST_TOKEN),
+                        amp_luna_token: cosmwasm_std::Addr::unchecked(ERIS_MAINNET_TOKEN),
                         protocol_fee_recipient: cosmwasm_std::Addr::unchecked(FEE),
                         protocol_fee_bps: 1000,
                     }).unwrap(),
-                WasmQuery::Smart { contract_addr, .. } if contract_addr == ERIS_TEST_HUB =>
-                    to_json_binary(&ErisConfigResponse { stake_token: ERIS_TEST_TOKEN.into() }).unwrap(),
-                WasmQuery::Smart { contract_addr, msg } if contract_addr == ERIS_TEST_TOKEN =>
+                WasmQuery::Smart { contract_addr, .. } if contract_addr == ERIS_MAINNET_HUB =>
+                    to_json_binary(&ErisConfigResponse { stake_token: ERIS_MAINNET_TOKEN.into() }).unwrap(),
+                WasmQuery::Smart { contract_addr, msg } if contract_addr == ERIS_MAINNET_TOKEN =>
                     match from_json::<AmpQuery>(msg).unwrap() {
-                        AmpQuery::Minter {} => to_json_binary(&Some(AmpMinter { minter: ERIS_TEST_HUB.into() })).unwrap(),
+                        AmpQuery::Minter {} => to_json_binary(&Some(AmpMinter { minter: ERIS_MAINNET_HUB.into() })).unwrap(),
                         AmpQuery::Balance { address } => {
                             let b = read_balances.lock().unwrap();
                             let amount = if address == principal_for_query.as_str() { b[0] }
@@ -2412,7 +2415,7 @@ mod eris_adapter_tests {
         assert_eq!(bond.messages[0].id, REPLY_ERIS_BOND_ID);
         match &bond.messages[0].msg {
             CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, msg, funds }) => {
-                assert_eq!(contract_addr, ERIS_TEST_HUB);
+                assert_eq!(contract_addr, ERIS_MAINNET_HUB);
                 assert_eq!(funds, &coins(1000, "uluna"));
                 assert_eq!(msg, &to_json_binary(&ErisExecute::Bond { receiver: Some(principal.to_string()) }).unwrap());
             }
@@ -2426,7 +2429,7 @@ mod eris_adapter_tests {
         let send = reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_BOND_ID)).unwrap();
         match &send.messages[0].msg {
             CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, msg, funds }) => {
-                assert_eq!(contract_addr, ERIS_TEST_TOKEN);
+                assert_eq!(contract_addr, ERIS_MAINNET_TOKEN);
                 assert!(funds.is_empty());
                 assert_eq!(msg, &to_json_binary(&AmpExecute::Send {
                     contract: "jackpotvault".into(), amount: Uint128::new(800), msg: Binary::default()
