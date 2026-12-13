@@ -40,6 +40,8 @@ const MAX_UNBONDING_BATCHES: usize = 7;
 const UNSTAKE_BATCH_SPACING_SECS: u64 = 3 * 86_400;
 const DEFAULT_EXTRA_STAKE_SECS: u64 = 4 * 86_400;
 const TERRA_UNBONDING_SECS: u64 = 21 * 86_400;
+// Conservative cooldown; Cosmos also enforces its own redelegation restrictions.
+const LAST_REDELEGATION_AT: Item<u64> = Item::new("last_redelegation_at_v1");
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 // Immutable worldwide calendar: Sunday 18:00 UTC, no daylight-saving adjustment.
 // Mint and transfers pause Sunday 16:00–22:00 UTC, and while a draw is unresolved.
@@ -244,15 +246,8 @@ pub enum ExecuteMsg {
     ResolveDraw { signature: Binary },
     ProcessPayouts {},
 
-    UpdateValidator { new_validator: String, redelegate_uluna: Option<Uint128> },
-    UpdateConfig {
-        admin: Option<String>,
-        base_token_uri: Option<String>,
-        entry_deposit_uluna: Option<Uint128>,
-        exit_return_uluna: Option<Uint128>,
-        extra_stake_secs: Option<u64>,
-        unbonding_secs: Option<u64>,
-    },
+    // The sole privileged operation: move the entire actual bonded stake.
+    UpdateValidator { new_validator: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -567,7 +562,11 @@ pub fn instantiate(
         Some(addr) => deps.api.addr_validate(&addr)?.to_string(),
         None => info.sender.to_string(),
     };
-    let validator = deps.api.addr_validate(&msg.validator)?.to_string();
+    // A valoper address is NOT an account address. On Phoenix use the
+    // staking module's validator query rather than account addr_validate.
+    let validator = if env.block.chain_id == "phoenix-1" {
+        verified_validator(deps.as_ref(), &msg.validator)?
+    } else { deps.api.addr_validate(&msg.validator)?.to_string() };
 
     let entry_deposit = msg
         .entry_deposit_uluna
@@ -644,6 +643,10 @@ pub fn execute(
     msg: ExecuteMsg,
 ) -> StdResult<Response> {
     ensure_development_chain(&env)?;
+    // Do not accept production funds under a chain-level migration admin.
+    // The deployment must use --no-admin. The internal validator manager
+    // (Config.admin) is separate from the chain-level WASM admin.
+    if env.block.chain_id == "phoenix-1" { require_no_migration_admin(deps.as_ref(), &env)?; }
     // No external callbacks may change accounting while a conversion is in flight.
     if ERIS_CONVERSION.may_load(deps.storage)?.is_some() {
         return Err(StdError::generic_err("Reward conversion in progress."));
@@ -702,16 +705,8 @@ pub fn execute(
             no_draw_funds(&info)?;
             execute_process_payouts(deps, env)
         },
-        ExecuteMsg::UpdateValidator { new_validator, redelegate_uluna } => {
-            execute_update_validator(deps, info, new_validator, redelegate_uluna)
-        }
-        ExecuteMsg::UpdateConfig {
-            admin, base_token_uri, entry_deposit_uluna, exit_return_uluna,
-            extra_stake_secs, unbonding_secs,
-        } => execute_update_config(
-            deps, info, admin, base_token_uri, entry_deposit_uluna,
-            exit_return_uluna, extra_stake_secs, unbonding_secs,
-        ),
+        ExecuteMsg::UpdateValidator { new_validator } =>
+            execute_update_validator(deps, env, info, new_validator),
     }
 }
 
@@ -938,7 +933,8 @@ fn execute_burn_pass(
     let entry = RedemptionEntry {
         token_id,
         owner: info.sender.to_string(),
-        validator: terms.validator,
+        // All still-bonded principal follows the current pool validator.
+        validator: config.validator.clone(),
         amount_uluna: return_amount,
         started_at: now,
         unstake_at,
@@ -1095,18 +1091,15 @@ fn collect_due_unstake_messages(
     if due.is_empty() {
         return Ok((None, Uint128::zero(), 0));
     }
-    let validator = due[0].validator.clone();
-    if validator != config.validator {
-        return Err(StdError::generic_err("Validator migration mismatch; exits blocked safely."));
-    }
+    // Pending exits remain claims on pooled bonded stake after redelegation.
+    // Entries already undelegated retain their historical validator.
+    let validator = config.validator.clone();
     let mut total = Uint128::zero();
     let count = due.len();
     let unlocks_at = now.checked_add(config.unbonding_secs)
         .ok_or_else(|| StdError::generic_err("Unbonding time overflow."))?;
     for mut entry in due {
-        if entry.validator != validator {
-            return Err(StdError::generic_err("Mixed validator exit batch is unsafe."));
-        }
+        entry.validator = validator.clone();
         entry.unstaked_triggered = true;
         // Crucial: actual start of undelegation, not burn date + 7 days.
         entry.unlocks_at = unlocks_at;
@@ -1565,124 +1558,92 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
     }
 }
 
-/// Avoid breaking per-Pass validator exit rights. Any future migration
-/// of an active delegated pool needs a separately audited multi-validator
-/// ledger and migration procedure.
+/// The internal manager has exactly one privileged action. The actual
+/// delegation is queried from the chain; the caller supplies no amount,
+/// recipient wallet, fee, withdrawal address or arbitrary Cosmos message.
+fn verified_validator(deps: Deps, address: &str) -> StdResult<String> {
+    let validator = deps.querier.query_validator(address.to_string())?
+        .ok_or_else(|| StdError::generic_err("Destination must be a validator returned by the staking module."))?;
+    if validator.address != address {
+        return Err(StdError::generic_err("Validator address mismatch."));
+    }
+    Ok(validator.address)
+}
+
+fn require_no_migration_admin(deps: Deps, env: &Env) -> StdResult<()> {
+    let info = deps.querier.query_wasm_contract_info(env.contract.address.clone())?;
+    if info.admin.is_some() {
+        return Err(StdError::generic_err("Immutable Hunter Pass requires no chain-level migration admin."));
+    }
+    Ok(())
+}
+
 fn execute_update_validator(
     deps: DepsMut,
+    env: Env,
     info: MessageInfo,
     new_validator: String,
-    redelegate_uluna: Option<Uint128>,
 ) -> StdResult<Response> {
-    let mut config = CONFIG.load(deps.storage)?;
-    if info.sender.to_string() != config.admin {
+    no_draw_funds(&info)?;
+    let old = CONFIG.load(deps.storage)?;
+    if info.sender.as_str() != old.admin {
         return Err(StdError::generic_err("Unauthorized validator update."));
     }
-    if !config.total_staked_uluna.is_zero()
-        || !config.pending_claim_uluna.is_zero()
-        || !config.pending_unstake_uluna.is_zero()
-        || !config.permanent_pool_uluna.is_zero()
-        || redelegate_uluna.map(|amount| !amount.is_zero()).unwrap_or(false)
-    {
-        return Err(StdError::generic_err(
-            "Validator change/redelegation is disabled while Pass funds exist.",
-        ));
+    if new_validator == old.validator {
+        return Err(StdError::generic_err("Validator is already selected."));
     }
-    config.validator = deps.api.addr_validate(&new_validator)?.to_string();
-    CONFIG.save(deps.storage, &config)?;
-    Ok(Response::new().add_attribute("action", "update_empty_pool_validator"))
+    let target = verified_validator(deps.as_ref(), &new_validator)?;
+    if PENDING_DRAW.may_load(deps.storage)?.is_some() || env.block.time.seconds() >= old.next_draw_at {
+        return Err(StdError::generic_err("Finish the scheduled draw before changing validator."));
+    }
+    let delegations = deps.querier.query_all_delegations(env.contract.address.clone())?;
+    if delegations.iter().any(|d| d.validator != old.validator && !d.amount.amount.is_zero()) {
+        return Err(StdError::generic_err("Unexpected multi-validator delegation; refusing change."));
+    }
+    let delegation = deps.querier.query_delegation(&env.contract.address, &old.validator)?;
+    let actual = delegation.as_ref().map(|d| d.amount.amount).unwrap_or_default();
+    let mut updated = old.clone();
+    updated.validator = target.clone();
+    if actual.is_zero() {
+        if !old.total_staked_uluna.is_zero() {
+            return Err(StdError::generic_err("Missing bonded principal; validator change blocked."));
+        }
+        CONFIG.save(deps.storage, &updated)?;
+        return Ok(Response::new().add_attribute("action", "update_empty_pool_validator")
+            .add_attribute("old_validator", old.validator).add_attribute("new_validator", target));
+    }
+    let d = delegation.ok_or_else(|| StdError::generic_err("Missing delegation."))?;
+    if d.amount.denom != old.denom || d.can_redelegate.denom != old.denom || d.can_redelegate.amount < actual {
+        return Err(StdError::generic_err("The entire stake is not yet eligible for redelegation."));
+    }
+    let now = env.block.time.seconds();
+    if LAST_REDELEGATION_AT.may_load(deps.storage)?.map(|last| now < last.saturating_add(TERRA_UNBONDING_SECS)).unwrap_or(false) {
+        return Err(StdError::generic_err("Wait 21 days between nonzero redelegations."));
+    }
+    // No nominal liabilities are reduced even if actual stake has been slashed.
+    // Previously started unbondings remain on the original validator.
+    CONFIG.save(deps.storage, &updated)?;
+    LAST_REDELEGATION_AT.save(deps.storage, &now)?;
+    let msg = CosmosMsg::Staking(StakingMsg::Redelegate {
+        src_validator: old.validator.clone(), dst_validator: target.clone(),
+        amount: Coin { denom: old.denom.clone(), amount: actual },
+    });
+    // Harvest from the OLD validator before the staking mutation; record
+    // automatic distribution hook rewards in the existing reply ledger.
+    // Any failed submessage rolls back config, cooldown and accounting.
+    let response = start_reward_flow(deps, &env, &old, Some((msg, Uint128::zero())), None)?;
+    Ok(response.add_attribute("action", "redelegate_entire_pool")
+        .add_attribute("old_validator", old.validator)
+        .add_attribute("new_validator", target)
+        .add_attribute("redelegated_uluna", actual.to_string())
+        .add_attribute("nominal_bonded_uluna", old.total_staked_uluna.to_string()))
 }
 
-/// 7. UPDATE CONFIG: Yonetici tutar, sure veya IPFS URI ayarlarini gunceller
-#[allow(clippy::too_many_arguments)]
-fn execute_update_config(
-    deps: DepsMut,
-    info: MessageInfo,
-    admin: Option<String>,
-    base_token_uri: Option<String>,
-    entry_deposit_uluna: Option<Uint128>,
-    exit_return_uluna: Option<Uint128>,
-    extra_stake_secs: Option<u64>,
-    unbonding_secs: Option<u64>,
-) -> StdResult<Response> {
-    let mut config = CONFIG.load(deps.storage)?;
-    if info.sender.to_string() != config.admin {
-        return Err(StdError::generic_err("Yetkisiz islem: Sadece admin."));
-    }
-
-    if let Some(new_admin) = admin {
-        config.admin = deps.api.addr_validate(&new_admin)?.to_string();
-    }
-    if let Some(uri) = base_token_uri {
-        config.base_token_uri = uri;
-    }
-    if let Some(deposit) = entry_deposit_uluna {
-        config.entry_deposit_uluna = deposit;
-    }
-    if let Some(ret) = exit_return_uluna {
-        config.exit_return_uluna = ret;
-    }
-    fixed_terms(config.entry_deposit_uluna, config.exit_return_uluna)?;
-    // Do not change the contract's exit promise after the first Pass
-    // has been minted. On Terra mainnet the network unbonding is 21 days.
-    if config.next_token_id > 1
-        && (extra_stake_secs.map(|v| v != config.extra_stake_secs).unwrap_or(false)
-            || unbonding_secs.map(|v| v != config.unbonding_secs).unwrap_or(false))
-    {
-        return Err(StdError::generic_err("Exit schedule is locked after first mint."));
-    }
-    if let Some(secs) = extra_stake_secs {
-        if secs != DEFAULT_EXTRA_STAKE_SECS {
-            return Err(StdError::generic_err("The supported 25-28 day schedule requires 4 days before batching."));
-        }
-        config.extra_stake_secs = secs;
-    }
-    if let Some(secs) = unbonding_secs {
-        if secs != TERRA_UNBONDING_SECS {
-            return Err(StdError::generic_err("Terra unbonding must remain 21 days."));
-        }
-        config.unbonding_secs = secs;
-    }
-
-    CONFIG.save(deps.storage, &config)?;
-    Ok(Response::new().add_attribute("action", "update_config"))
-}
-
-/// 8. MIGRATE: Mevcut sozlesme adresini ve tum NFT/LUNA verilerini koruyarak kodu gunceller
+/// Deliberately reject migrations. Crucially, the chain-level admin must
+/// ALSO be absent: an admin could otherwise upload code that ignores this.
 #[entry_point]
-pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> {
-    ensure_development_chain(&env)?;
-    if STORAGE_LAYOUT.may_load(deps.storage)? != Some(LAYOUT_VERSION) {
-        return Err(StdError::generic_err("Unknown storage layout: separately audited migration required."));
-    }
-    if PENDING_DRAW.may_load(deps.storage)?.is_some()
-        || PAYOUT.may_load(deps.storage)?.is_some()
-        || ERIS_CONVERSION.may_load(deps.storage)?.is_some()
-        || REWARD_WITHDRAWAL.may_load(deps.storage)?.is_some()
-        || STAKE_MUTATION.may_load(deps.storage)?.is_some() {
-        return Err(StdError::generic_err("Cannot migrate while settlement or conversion is in flight."));
-    }
-    let config = CONFIG.load(deps.storage)?;
-    if msg.new_entry_deposit_uluna.map(|v| v != config.entry_deposit_uluna).unwrap_or(false)
-        || msg.new_exit_return_uluna.map(|v| v != config.exit_return_uluna).unwrap_or(false)
-        || msg.new_extra_stake_secs.map(|v| v != config.extra_stake_secs).unwrap_or(false)
-        || msg.new_unbonding_secs.map(|v| v != config.unbonding_secs).unwrap_or(false)
-        || msg.new_validator.as_ref().map(|v| v != &config.validator).unwrap_or(false)
-        || msg.new_next_draw_at.is_some() {
-        return Err(StdError::generic_err("Compatible migration cannot change protocol terms, validator or draw schedule."));
-    }
-    fixed_terms(config.entry_deposit_uluna, config.exit_return_uluna)?;
-    if config.denom != "uluna" || !is_scheduled_draw(config.next_draw_at) {
-        return Err(StdError::generic_err("Invalid stored configuration."));
-    }
-    let expected_bonded = config.entry_deposit_uluna.checked_mul(Uint128::from(config.active_nft_count))?
-        .checked_add(config.permanent_pool_uluna)?.checked_add(config.pending_unstake_uluna)?;
-    if expected_bonded != config.total_staked_uluna || MATURED_PRINCIPAL.load(deps.storage)? > config.pending_claim_uluna {
-        return Err(StdError::generic_err("Principal ledger invariant failed."));
-    }
-    // No balance, liability, counter, NFT, vault address or draw state is reset.
-    set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
-    Ok(Response::new().add_attribute("action", "compatible_migration").add_attribute("version", CONTRACT_VERSION))
+pub fn migrate(_deps: DepsMut, _env: Env, _msg: MigrateMsg) -> StdResult<Response> {
+    Err(StdError::generic_err("Hunter Pass is immutable; migrations disabled."))
 }
 
 #[entry_point]
@@ -1741,7 +1702,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&ActiveTokensResponse { token_ids })
         }
         QueryMsg::GetRedemption { token_id } => {
-            let entry = REDEMPTIONS.may_load(deps.storage, token_id)?;
+            let mut entry = REDEMPTIONS.may_load(deps.storage, token_id)?;
+            if let Some(ref mut e) = entry { if !e.unstaked_triggered { e.validator = CONFIG.load(deps.storage)?.validator; } }
             to_json_binary(&build_redemption_response(entry, env.block.time.seconds()))
         }
         QueryMsg::GetUserRedemptions { owner } => {
@@ -1786,7 +1748,8 @@ fn query_owner_exits(deps: Deps, now: u64, owner: String, start_after: Option<u6
     let mut list = Vec::new();
     let mut cursor = None;
     for id in ids.into_iter().take(limit as usize) {
-        let entry = REDEMPTIONS.load(deps.storage, id)?;
+        let mut entry = REDEMPTIONS.load(deps.storage, id)?;
+        if !entry.unstaked_triggered { entry.validator = CONFIG.load(deps.storage)?.validator; }
         if entry.owner != owner.as_str() || entry.claimed {
             return Err(StdError::generic_err("Owner redemption index mismatch."));
         }
@@ -1971,14 +1934,13 @@ mod tests {
             _ => panic!("BankMsg::Send bekleniyordu"),
         }
 
-        // Validator changes are blocked after permanent retained stake exists.
+        // A destination absent from the staking module is rejected.
         assert!(execute(
             deps.as_mut(),
             env,
             mock_info("admin", &[]),
             ExecuteMsg::UpdateValidator {
                 new_validator: VALIDATOR_2.to_string(),
-                redelegate_uluna: Some(Uint128::new(100_000_000)),
             },
         ).is_err());
     }
@@ -2472,13 +2434,13 @@ mod hunter_653_regression_tests {
 }
 
 #[cfg(test)]
-mod compatible_upgrade_tests {
+mod immutable_admin_tests {
     use super::*;
     use cosmwasm_std::{coins, from_json, Timestamp};
     use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
 
     #[test]
-    fn compatible_upgrade_keeps_positions_and_indexed_exits() {
+    fn migration_rejection_keeps_positions_and_indexed_exits() {
         let mut deps = mock_dependencies();
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1798999200 - 7201);
@@ -2499,9 +2461,11 @@ mod compatible_upgrade_tests {
         STAKE_MUTATION.remove(deps.as_mut().storage);
         REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(123)).unwrap();
         let before = CONFIG.load(deps.as_ref().storage).unwrap();
+        // Former privileged config changes are no longer even valid messages.
+        assert!(from_json::<ExecuteMsg>(br#"{"update_config":{"admin":"attacker"}}"#).is_err());
         let msg = MigrateMsg {new_entry_deposit_uluna:None,new_exit_return_uluna:None,
             new_extra_stake_secs:None,new_unbonding_secs:None,new_validator:None,new_next_draw_at:None};
-        migrate(deps.as_mut(),env.clone(),msg.clone()).unwrap();
+        assert!(migrate(deps.as_mut(),env.clone(),msg.clone()).is_err());
         assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap(),before);
         assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(),Uint128::new(123));
         assert_eq!(PASS_METADATA.load(deps.as_ref().storage,3).unwrap().numbers,numbers);
