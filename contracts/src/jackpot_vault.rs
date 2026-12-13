@@ -375,6 +375,66 @@ mod tests {
     use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
 
     #[test]
+    fn reserved_jackpot_pays_only_once_and_keeps_dust_and_late_transfers() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "hunter-pass-local".into();
+        use std::sync::{Arc, Mutex};
+        let actual = Arc::new(Mutex::new(100u128));
+        let read = actual.clone();
+        let due = Arc::new(Mutex::new(false));
+        let read_due = due.clone();
+        let now = env.block.time.seconds();
+        deps.querier.update_wasm(move |q| {
+            let data = match q {
+                WasmQuery::Smart { contract_addr, .. } if contract_addr == "amplunatest" =>
+                    to_json_binary(&TokenBalance { balance: Uint128::new(*read.lock().unwrap()) }).unwrap(),
+                WasmQuery::Smart { contract_addr, .. } if contract_addr == "principal" => Binary::from(
+                    format!(r#"{{"next_draw_at":{},"pending_draw":null}}"#, if *read_due.lock().unwrap() { now } else { now+1 }).into_bytes()
+                ),
+                _ => panic!("Unexpected query"),
+            };
+            SystemResult::Ok(ContractResult::Ok(data))
+        });
+        instantiate(deps.as_mut(), env.clone(), mock_info("creator", &[]), InstantiateMsg {
+            principal_contract: "principal".into(), amp_luna_token: "amplunatest".into(),
+            protocol_fee_recipient: PROTOCOL_FEE_RECIPIENT.into(),
+        }).unwrap();
+        execute(deps.as_mut(), env.clone(), mock_info("anyone", &[]), ExecuteMsg::SyncDonations {}).unwrap();
+        *due.lock().unwrap() = true;
+        *actual.lock().unwrap() = 150; // Late transfer must not enter this draw.
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("keeper", &[]), ExecuteMsg::SyncDonations {}).is_err());
+        let reserve = ExecuteMsg::ReserveDraw { week: 1, expected_pot: Uint128::new(100) };
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("keeper", &[]), reserve.clone()).is_err());
+        execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), reserve.clone()).unwrap();
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), reserve).is_err());
+        execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), ExecuteMsg::SetWinners { week: 1, winner_count: 3 }).unwrap();
+        let q: JackpotBalanceResponse = from_json(query(deps.as_ref(), env.clone(), QueryMsg::JackpotBalance {}).unwrap()).unwrap();
+        assert_eq!(q.reserved_amp_luna, Uint128::new(99));
+        assert_eq!(q.available_amp_luna, Uint128::new(1));
+        assert_eq!(q.unallocated_amp_luna, Uint128::new(50));
+        let pay = |id| ExecuteMsg::PayBatch { week: 1, winners: vec![WinnerPayment { token_id:id, recipient:"alice".into() }] };
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("keeper", &[]), pay(1)).is_err());
+        let p = execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), pay(1)).unwrap();
+        assert_eq!(p.messages.len(), 1);
+        *actual.lock().unwrap() = 117;
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), pay(1)).is_err());
+        execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), pay(2)).unwrap();
+        *actual.lock().unwrap() = 84;
+        execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), pay(3)).unwrap();
+        *actual.lock().unwrap() = 51;
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("principal", &[]), pay(3)).is_err());
+        let q: JackpotBalanceResponse = from_json(query(deps.as_ref(), env.clone(), QueryMsg::JackpotBalance {}).unwrap()).unwrap();
+        assert_eq!(q.reserved_amp_luna, Uint128::zero());
+        assert_eq!(q.available_amp_luna, Uint128::new(1));
+        assert_eq!(q.unallocated_amp_luna, Uint128::new(50));
+        *due.lock().unwrap() = false;
+        execute(deps.as_mut(), env.clone(), mock_info("anyone", &[]), ExecuteMsg::SyncDonations {}).unwrap();
+        let q: JackpotBalanceResponse = from_json(query(deps.as_ref(), env, QueryMsg::JackpotBalance {}).unwrap()).unwrap();
+        assert_eq!(q.available_amp_luna, Uint128::new(51));
+    }
+
+    #[test]
     fn fixed_fee_conservation_and_rounding() {
         for gross in [0u128, 1, 9, 10, 11, 1_000_000_000, u128::MAX] {
             let gross = Uint128::new(gross);
