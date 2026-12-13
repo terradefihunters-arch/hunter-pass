@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DirectSecp256k1HdWallet } from '@cosmjs/proto-signing';
 import { SigningCosmWasmClient } from '@cosmjs/cosmwasm-stargate';
 import { GasPrice } from '@cosmjs/stargate';
@@ -26,8 +27,37 @@ const send = async msg => {
   const result = await client.execute(account.address, CONTRACT_ADDRESS, msg, 'auto');
   console.log(Object.keys(msg)[0], result.transactionHash);
 };
-// The keeper cannot select a round or recipients. It only relays the
-// signature for the exact on-chain round, and triggers bounded payouts.
+
+// Experimental proof producer matching contracts/src/vdf.rs; NOT production-ready.
+const VDF_N = 25195908475657893494027183240048398571429282126204032027777137836043662020707595556264018525880784406918290641249515082189298559149176184502808489120072844992687392807287776735971418347270261896375014971824691165077613379859095700097330459748808428401797429100642458691817195118746121515172654632282216869987549182422433637259085141865462043576798423387184774447920739934236584823824281198163815010674810451660377306056201619676256133844143603833904414952634432190114657544454178424020924616515723350778707749817125772467962926386356373289912154831438167899885040445364023527381951378636564391212010397122822120720357n;
+const VDF_STEPS = 65536;
+const width = 256;
+const enc = x => Buffer.from(x.toString(16).padStart(width*2,'0'),'hex');
+const int = b => BigInt('0x'+Buffer.from(b).toString('hex'));
+const sha = b => createHash('sha256').update(b).digest();
+function square(x,steps) { for(let i=0;i<steps;i++) x=x*x%VDF_N; return x; }
+function modpow(x,e) { let r=1n; while(e>0n){if(e&1n)r=r*x%VDF_N;x=x*x%VDF_N;e>>=1n;} return r; }
+function challenge(x,y,v,t) {
+  const time=Buffer.alloc(8);time.writeBigUInt64BE(BigInt(t));
+  return int(sha(Buffer.concat([Buffer.from('HunterPass/VDF/research/v1'),enc(VDF_N),time,enc(x),enc(y),enc(v)])).subarray(0,16));
+}
+function makeVdfProof(seed) {
+  const b=Buffer.from(seed,'base64');
+  if(b.length!==32)throw Error('Invalid VDF seed');
+  let x=int(b);x=x*x%VDF_N;
+  let y=square(x,VDF_STEPS), t=VDF_STEPS;
+  const output=enc(y).toString('base64'),proof=[];
+  while(t>1) {
+    const v=square(x,t/2), r=challenge(x,y,v,t);
+    proof.push(enc(v).toString('base64'));
+    x=modpow(x,r)*v%VDF_N; y=modpow(v,r)*y%VDF_N; t/=2;
+  }
+  if(x*x%VDF_N!==y)throw Error('VDF transcript failed');
+  return {output,proof};
+}
+
+// The experimental VDF seed is stored by StartDraw. The keeper submits a proof.
+// Start block selection is not unbiased entropy: production remains disabled.
 async function draw() {
   let status = await query({ get_draw_status: {} });
   const now = Date.parse((await client.getBlock()).header.time) / 1000;
@@ -39,18 +69,13 @@ async function draw() {
   if (!status.pending_draw) return;
   let payout = await query({ get_payout_status: {} });
   if (!payout) {
-    const round = Number(status.pending_draw.target_round);
-    if (!Number.isSafeInteger(round) || round < 1) throw new Error('Invalid fixed round');
-    if (now < 1692803367 + (round - 1) * 3) return;
-    const response = await fetch('https://api.drand.sh/v2/beacons/quicknet/rounds/' + round, {
-      signal: AbortSignal.timeout(15000)
-    });
-    if (!response.ok) throw new Error('Drand round unavailable');
-    const proof = await response.json();
-    if (Number(proof.round) !== round || !/^[0-9a-fA-F]{96}$/.test(proof.signature)) {
-      throw new Error('Invalid Quicknet response');
-    }
-    await send({ resolve_draw: { signature: Buffer.from(proof.signature, 'hex').toString('base64') } });
+    const challenge=await query({get_vdf_challenge:{}});
+    if (!challenge || Number(challenge.week)!==Number(status.pending_draw.week) ||
+        Number(challenge.steps)!==VDF_STEPS) throw Error('Invalid VDF challenge');
+    if (now>=Number(challenge.expires_at)) { await send({expire_draw:{}}); return; }
+    const height=Number(await client.getHeight());
+    if (height<Number(challenge.ready_height)) return;
+    await send({resolve_draw:makeVdfProof(challenge.seed)});
     payout = await query({ get_payout_status: {} });
   }
   // Bounded work per run. Each successful batch is committed independently.
