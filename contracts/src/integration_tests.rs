@@ -60,6 +60,8 @@ fn hub_exec(deps: DepsMut, _: Env, info: MessageInfo, msg: HubMsg) -> StdResult<
 // execute the unmodified principal contract, including payout and replies.
 fn fixture_execute(mut deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
     let is_start=matches!(&msg,ExecuteMsg::StartDraw {});
+    // Exercise the actual chain-level immutable check in the local integration fixture.
+    require_no_migration_admin(deps.as_ref(), &env)?;
     let res=execute(deps.branch(),env,info,msg)?;
     if is_start {
         if let Some(mut pending)=PENDING_DRAW.may_load(deps.storage)? {
@@ -102,7 +104,11 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     let p=app.instantiate_contract(principal_id,admin.clone(),&InstantiateMsg {
         admin:None,validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
-    },&[],"principal",Some(admin.to_string())).unwrap();
+    },&[],"principal",None).unwrap();
+    assert!(app.wrap().query_wasm_contract_info(p.clone()).unwrap().admin.is_none());
+    let migration = MigrateMsg {new_entry_deposit_uluna:None,new_exit_return_uluna:None,
+        new_extra_stake_secs:None,new_unbonding_secs:None,new_validator:None,new_next_draw_at:None};
+    assert!(app.migrate_contract(admin.clone(),p.clone(),&migration,principal_id).is_err());
     let sig=Binary::from(hex::decode(SIG).unwrap());
     let numbers=sample_six(verify_quicknet(123,&sig).unwrap()).unwrap();
     let other=if numbers==[1,2,3,4,5,6]{[1,2,3,4,5,7]}else{[1,2,3,4,5,6]};
@@ -181,4 +187,92 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(balance(&app,&p),pot-share-share);
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::Receive(cw20::Cw20ReceiveMsg {sender:keeper.to_string(),amount:Uint128::new(1),msg:to_json_binary(&ReceiveHook::DonateJackpot{}).unwrap()}),&[]).is_err());
     println!("Integrated transaction flow: mint, stake donation, fee-free CW20 donation, harvest, failed/successful Bond, BLS proof, real CW20 payouts, unbond, claim and replay rejection passed");
+}
+
+
+// Tests real staking module redelegation, pending exits on both sides of the
+// move, owner protection and immutable chain admin. No Eris mock is needed.
+#[test]
+fn validator_only_manager_moves_bonded_pool_without_touching_exits_or_wallets() {
+    let admin=Addr::unchecked("admin");
+    let alice=Addr::unchecked("alice");
+    let keeper=Addr::unchecked("keeper");
+    let start=DRAW-6*DAY_SECS;
+    let mut app=AppBuilder::new().build(|router,api,storage|{
+        let mut block=cosmwasm_std::testing::mock_env().block;
+        block.time=Timestamp::from_seconds(start);
+        block.chain_id="hunter-pass-local".into();
+        router.staking.setup(storage,StakingInfo{bonded_denom:"uluna".into(),unbonding_time:TERRA_UNBONDING_SECS,apr:Decimal::percent(15)}).unwrap();
+        for address in ["validator","validatornext","validatorthird"] {
+            router.staking.add_validator(api,storage,&block,Validator{address:address.into(),commission:Decimal::zero(),max_commission:Decimal::one(),max_change_rate:Decimal::one()}).unwrap();
+        }
+        for owner in [&admin,&alice,&keeper]{
+            router.bank.init_balance(storage,owner,coins(2_000_000_000,"uluna")).unwrap();
+        }
+    });
+    app.update_block(|b|{b.chain_id="hunter-pass-local".into();b.time=Timestamp::from_seconds(start);});
+    let code=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_reply(reply).with_migrate(migrate)));
+    let p=app.instantiate_contract(code,admin.clone(),&InstantiateMsg {
+        admin:Some(admin.to_string()),validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
+        base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
+    },&[],"immutable",None).unwrap();
+    assert!(app.wrap().query_wasm_contract_info(p.clone()).unwrap().admin.is_none());
+    let config=|app:&cw_multi_test::App| -> Config {app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetConfig{}).unwrap()};
+    let redemption=|app:&cw_multi_test::App,id:u64| -> RedemptionEntry {
+        app.wrap().query_wasm_smart::<RedemptionResponse>(p.clone(),&QueryMsg::GetRedemption{token_id:id}).unwrap().entry.unwrap()
+    };
+    let staked=|app:&cw_multi_test::App,validator:&str| -> Uint128 {
+        app.wrap().query_delegation(p.clone(),validator).unwrap().map(|d|d.amount.amount).unwrap_or_default()
+    };
+    for _ in 0..3 {
+        app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::MintPass{numbers:[1,2,3,4,5,6]},&coins(100_000_000,"uluna")).unwrap();
+    }
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::BurnPass{token_id:1},&[]).unwrap();
+    app.update_block(|b|{b.time=b.time.plus_seconds(4*DAY_SECS+1);b.height+=1;});
+    app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessDueUnstakes{limit:None},&[]).unwrap();
+    let old_exit=redemption(&app,1);
+    assert!(old_exit.unstaked_triggered);
+    assert_eq!(old_exit.validator,"validator");
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::BurnPass{token_id:2},&[]).unwrap();
+    let before=config(&app);
+    let admin_before=app.wrap().query_balance(admin.clone(),"uluna").unwrap().amount;
+    let alice_before=app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount;
+    let move_msg=ExecuteMsg::UpdateValidator{new_validator:"validatornext".into()};
+    assert!(app.execute_contract(keeper.clone(),p.clone(),&move_msg,&[]).is_err());
+    assert!(app.execute_contract(admin.clone(),p.clone(),&move_msg,&coins(1,"uluna")).is_err());
+    assert!(app.execute_contract(admin.clone(),p.clone(),&ExecuteMsg::UpdateValidator{new_validator:"unknownvalidator".into()},&[]).is_err());
+    assert!(app.execute_contract(admin.clone(),p.clone(),&ExecuteMsg::UpdateValidator{new_validator:"validator".into()},&[]).is_err());
+    assert_eq!(config(&app),before);
+    assert_eq!(staked(&app,"validator"),Uint128::new(210_000_000));
+    app.execute_contract(admin.clone(),p.clone(),&move_msg,&[]).unwrap();
+    let mut expected=before;expected.validator="validatornext".into();
+    assert_eq!(config(&app),expected);
+    assert_eq!(staked(&app,"validator"),Uint128::zero());
+    assert_eq!(staked(&app,"validatornext"),Uint128::new(210_000_000));
+    assert_eq!(app.wrap().query_balance(admin.clone(),"uluna").unwrap().amount,admin_before);
+    assert_eq!(app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount,alice_before);
+    assert_eq!(redemption(&app,1),old_exit);
+    assert_eq!(redemption(&app,2).validator,"validatornext");
+    let reserve:Uint128=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetRewardReserve{}).unwrap();
+    assert!(!reserve.is_zero());
+    assert!(app.execute_contract(admin.clone(),p.clone(),&ExecuteMsg::UpdateValidator{new_validator:"validatorthird".into()},&[]).is_err());
+    assert_eq!(config(&app),expected);
+    // The last active NFT was minted before the validator change.
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::BurnPass{token_id:3},&[]).unwrap();
+    assert_eq!(redemption(&app,3).validator,"validatornext");
+    app.update_block(|b|{b.time=b.time.plus_seconds(4*DAY_SECS+1);b.height+=1;});
+    app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessDueUnstakes{limit:None},&[]).unwrap();
+    assert_eq!(staked(&app,"validatornext"),Uint128::new(30_000_000));
+    assert_eq!(config(&app).pending_claim_uluna,Uint128::new(270_000_000));
+    assert_eq!(redemption(&app,2).validator,"validatornext");
+    assert_eq!(redemption(&app,3).validator,"validatornext");
+    app.update_block(|b|{b.time=b.time.plus_seconds(TERRA_UNBONDING_SECS+1);b.height+=1;});
+    app.update_block(|b|{b.height+=1;});
+    for id in 1..=3 {
+        app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:id},&[]).unwrap();
+    }
+    assert_eq!(app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount,alice_before+Uint128::new(270_000_000));
+    assert_eq!(config(&app).pending_claim_uluna,Uint128::zero());
+    assert_eq!(config(&app).permanent_pool_uluna,Uint128::new(30_000_000));
+    assert_eq!(app.wrap().query_balance(admin,"uluna").unwrap().amount,admin_before);
 }
