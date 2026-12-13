@@ -22,6 +22,8 @@ pub const DEFAULT_EXIT_RETURN_ULUNA: u128 = 900_000_000;     // 900 LUNA cikista
 
 // SubMsg Reply ID
 const REPLY_REWARD_WITHDRAW_ID: u64 = 7;
+const REPLY_STAKING_MUTATION_ID: u64 = 8;
+const MAX_UNBONDING_BATCHES: usize = 7;
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 const DRAND_DELAY_SECS: u64 = 120;
 const DRAND_PERIOD_SECS: u64 = 3;
@@ -49,7 +51,9 @@ pub struct Config {
     pub active_nft_count: u64,
     pub total_staked_uluna: Uint128,
     pub permanent_pool_uluna: Uint128,
-    /// Unstake edilmis ve 28. gun cekimi icin ayrilmis likit uluna miktari
+    /// Burned pass principal still delegated, pending its scheduled undelegation.
+    pub pending_unstake_uluna: Uint128,
+    /// Undelegated principal in unbonding, or matured and awaiting redemption.
     pub pending_claim_uluna: Uint128,
     pub current_week: u64,
     pub next_draw_at: u64,
@@ -93,6 +97,24 @@ pub struct PendingDraw {
     pub balance_before_withdraw_uluna: Uint128,
     /// Set by reply() to the exact balance increase caused by that withdrawal.
     pub withdrawn_staking_rewards_uluna: Option<Uint128>,
+    /// Snapshot of all recorded staking rewards allocated to this weekly draw.
+    pub prize_uluna: Option<Uint128>,
+}
+
+/// One tracked explicit withdrawal, optionally followed by one staking operation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RewardWithdrawalContext {
+    pub balance_before_uluna: Uint128,
+    pub mutation: Option<CosmosMsg>,
+    pub mutation_spend_uluna: Uint128,
+    pub draw_week: Option<u64>,
+}
+
+/// Tracks automatic rewards (if any) credited during Delegate/Undelegate hooks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StakeMutationContext {
+    pub balance_before_uluna: Uint128,
+    pub expected_spend_uluna: Uint128,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -224,6 +246,16 @@ pub const REDEMPTIONS: Map<u64, RedemptionEntry> = Map::new("redemptions");
 pub const DRAWS: Map<u64, DrawRecord> = Map::new("draws");
 pub const PENDING_DRAW: Item<PendingDraw> = Item::new("pending_draw");
 pub const PASS_TERMS: Map<u64, PassTerms> = Map::new("pass_terms");
+/// This ledger contains ONLY verified staking-reward withdrawals, never principal or donations.
+pub const REWARD_POOL: Item<Uint128> = Item::new("reward_pool_v2");
+pub const REWARD_WITHDRAWAL: Item<RewardWithdrawalContext> = Item::new("reward_withdrawal_v2");
+pub const STAKE_MUTATION: Item<StakeMutationContext> = Item::new("stake_mutation_v2");
+/// One unbonding operation (not one entry per Pass) per batch, with a conservative 7-slot cap.
+pub const UNBONDING_BATCHES: Map<u64, u64> = Map::new("unbonding_batches_v2");
+pub const NEXT_UNBONDING_BATCH: Item<u64> = Item::new("next_unbonding_batch_v2");
+/// O(1) draw selection; ACTIVE_TOKENS is retained for public pagination.
+pub const ACTIVE_BY_INDEX: Map<u64, u64> = Map::new("active_by_index_v2");
+pub const INDEX_BY_ACTIVE: Map<u64, u64> = Map::new("index_by_active_v2");
 
 type HunterPassNft = Cw721ContractBase<'static, Cw721Extension, Empty, Empty, Empty>;
 fn nft_contract() -> HunterPassNft {
@@ -275,12 +307,15 @@ pub fn instantiate(
         active_nft_count: 0,
         total_staked_uluna: Uint128::zero(),
         permanent_pool_uluna: Uint128::zero(),
+        pending_unstake_uluna: Uint128::zero(),
         pending_claim_uluna: Uint128::zero(),
         current_week: 0,
         next_draw_at: env.block.time.seconds().saturating_add(DRAW_INTERVAL_SECS),
     };
 
     CONFIG.save(deps.storage, &config)?;
+    REWARD_POOL.save(deps.storage, &Uint128::zero())?;
+    NEXT_UNBONDING_BATCH.save(deps.storage, &1)?;
 
     nft_contract()
         .instantiate(
@@ -409,6 +444,8 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResul
         )
         .map_err(|err| StdError::generic_err(format!("CW721 mint: {err}")))?;
     ACTIVE_TOKENS.save(deps.storage, token_id, &())?;
+    ACTIVE_BY_INDEX.save(deps.storage, config.active_nft_count, &token_id)?;
+    INDEX_BY_ACTIVE.save(deps.storage, token_id, &config.active_nft_count)?;
     PASS_TERMS.save(deps.storage, token_id, &PassTerms {
         entry_deposit_uluna: deposit_amount,
         exit_return_uluna: config.exit_return_uluna,
@@ -419,24 +456,21 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo) -> StdResul
     config.active_nft_count += 1;
     config.total_staked_uluna += deposit_amount;
 
-    // Arka planda 7 gunu dolmus en fazla 5 cikis varsa otomatik unstake mesaji ekle
-    let (auto_unstake_msgs, auto_unstaked_total) =
-        collect_due_unstake_messages(deps.storage, env.block.time.seconds(), 5)?;
-    config.pending_claim_uluna += auto_unstaked_total;
-
     CONFIG.save(deps.storage, &config)?;
 
     let delegate_msg = CosmosMsg::Staking(StakingMsg::Delegate {
-        validator: config.validator,
+        validator: config.validator.clone(),
         amount: Coin {
-            denom: config.denom,
+            denom: config.denom.clone(),
             amount: deposit_amount,
         },
     });
-
-    Ok(Response::new()
-        .add_message(delegate_msg)
-        .add_messages(auto_unstake_msgs)
+    // Explicit withdraw before changing delegation captures automatic rewards
+    // that Cosmos distribution would otherwise silently credit to the contract.
+    let response = start_reward_flow(
+        deps, &env, &config, Some((delegate_msg, deposit_amount)), None,
+    )?;
+    Ok(response
         .add_attribute("action", "mint_pass")
         .add_attribute("owner", sender)
         .add_attribute("token_id", token_id.to_string())
@@ -469,6 +503,16 @@ fn execute_burn_pass(
         .burn(deps.branch(), env.clone(), info.clone(), token_id.to_string())
         .map_err(|err| StdError::generic_err(format!("CW721 burn: {err}")))?;
     ACTIVE_TOKENS.remove(deps.storage, token_id);
+    let index = INDEX_BY_ACTIVE.load(deps.storage, token_id)?;
+    let last_index = config.active_nft_count.checked_sub(1)
+        .ok_or_else(|| StdError::generic_err("Active pass index underflow."))?;
+    if index != last_index {
+        let moved_id = ACTIVE_BY_INDEX.load(deps.storage, last_index)?;
+        ACTIVE_BY_INDEX.save(deps.storage, index, &moved_id)?;
+        INDEX_BY_ACTIVE.save(deps.storage, moved_id, &index)?;
+    }
+    ACTIVE_BY_INDEX.remove(deps.storage, last_index);
+    INDEX_BY_ACTIVE.remove(deps.storage, token_id);
     PASS_TERMS.remove(deps.storage, token_id);
 
     let now = env.block.time.seconds();
@@ -491,9 +535,9 @@ fn execute_burn_pass(
     REDEMPTIONS.save(deps.storage, token_id, &entry)?;
 
     config.active_nft_count = config.active_nft_count.saturating_sub(1);
-    config.total_staked_uluna = config.total_staked_uluna
-        .checked_sub(return_amount)
-        .map_err(|_| StdError::generic_err("Staked amount accounting underflow."))?;
+    // The entire 1,000 LUNA remains bonded until the scheduled 900-LUNA
+    // undelegation actually executes. Burn does not unbond any principal.
+    config.pending_unstake_uluna += return_amount;
     config.permanent_pool_uluna += pool_keep;
     CONFIG.save(deps.storage, &config)?;
 
@@ -507,69 +551,174 @@ fn execute_burn_pass(
         .add_attribute("unlocks_at", unlocks_at.to_string()))
 }
 
-/// Yardimci Fonksiyon: 7 gunluk ek stake suresi dolan bekleyen cikislar icin Undelegate mesajlarini toplar
+/// Separates proven staking rewards from all other LUNA in the contract bank.
+/// The explicit withdrawal is handled first, then a Delegate/Undelegate submessage
+/// is reconciled in its own reply (including its automatic distribution hook).
+fn start_reward_flow(
+    deps: DepsMut,
+    env: &Env,
+    config: &Config,
+    mutation: Option<(CosmosMsg, Uint128)>,
+    draw_week: Option<u64>,
+) -> StdResult<Response> {
+    let balance = deps.querier.query_balance(&env.contract.address, &config.denom)?.amount;
+    let (mutation_msg, mutation_spend) = match mutation {
+        Some((msg, spend)) => (Some(msg), spend),
+        None => (None, Uint128::zero()),
+    };
+
+    let delegation = deps.querier.query_delegation(&env.contract.address, &config.validator)?;
+    if delegation.is_some() {
+        REWARD_WITHDRAWAL.save(deps.storage, &RewardWithdrawalContext {
+            balance_before_uluna: balance,
+            mutation: mutation_msg,
+            mutation_spend_uluna: mutation_spend,
+            draw_week,
+        })?;
+        let withdraw = CosmosMsg::Distribution(DistributionMsg::WithdrawDelegatorReward {
+            validator: config.validator.clone(),
+        });
+        return Ok(Response::new()
+            .add_submessage(SubMsg::reply_on_success(withdraw, REPLY_REWARD_WITHDRAW_ID)));
+    }
+
+    // First Mint has no existing delegation/rewards. It must not issue a
+    // WithdrawDelegatorReward message against a nonexistent delegation.
+    if let Some(week) = draw_week {
+        let mut pending = PENDING_DRAW.load(deps.storage)?;
+        if pending.week != week {
+            return Err(StdError::generic_err("Wrong pending draw week."));
+        }
+        pending.prize_uluna = Some(REWARD_POOL.may_load(deps.storage)?.unwrap_or_default());
+        PENDING_DRAW.save(deps.storage, &pending)?;
+    }
+
+    if let Some(msg) = mutation_msg {
+        STAKE_MUTATION.save(deps.storage, &StakeMutationContext {
+            balance_before_uluna: balance,
+            expected_spend_uluna: mutation_spend,
+        })?;
+        return Ok(Response::new()
+            .add_submessage(SubMsg::reply_on_success(msg, REPLY_STAKING_MUTATION_ID)));
+    }
+    Ok(Response::new())
+}
+
+fn record_reward_delta(
+    storage: &mut dyn cosmwasm_std::Storage,
+    earned: Uint128,
+) -> StdResult<Uint128> {
+    let old = REWARD_POOL.may_load(storage)?.unwrap_or_default();
+    let updated = old.checked_add(earned)
+        .map_err(|_| StdError::generic_err("Reward ledger overflow."))?;
+    REWARD_POOL.save(storage, &updated)?;
+    Ok(updated)
+}
+
+/// Group all due exits for one validator into ONE undelegation. Terra limits
+/// outstanding unbonding entries per (delegator, validator); a full batch
+/// queue delays exit processing rather than reverting unrelated mint/draws.
 fn collect_due_unstake_messages(
     storage: &mut dyn cosmwasm_std::Storage,
     now: u64,
     max_items: usize,
-) -> StdResult<(Vec<CosmosMsg>, Uint128)> {
-    let config = CONFIG.load(storage)?;
-    let mut due_entries: Vec<RedemptionEntry> = Vec::new();
+) -> StdResult<(Option<CosmosMsg>, Uint128, usize)> {
     if max_items == 0 {
-        return Ok((Vec::new(), Uint128::zero()));
+        return Ok((None, Uint128::zero(), 0));
+    }
+    let mut config = CONFIG.load(storage)?;
+
+    // Garbage-collect completed batches and conservatively observe the
+    // seven-entry chain limit. We do not assert that slashed funds arrived.
+    let mut finished = Vec::new();
+    let mut ongoing = 0usize;
+    for item in UNBONDING_BATCHES.range(storage, None, None, Order::Ascending) {
+        let (id, finishes_at) = item?;
+        if finishes_at <= now {
+            finished.push(id);
+        } else {
+            ongoing += 1;
+        }
+    }
+    for id in finished {
+        UNBONDING_BATCHES.remove(storage, id);
+    }
+    if ongoing >= MAX_UNBONDING_BATCHES {
+        return Ok((None, Uint128::zero(), 0));
     }
 
+    let mut due = Vec::new();
     for item in REDEMPTIONS.range(storage, None, None, Order::Ascending) {
         let (_id, entry) = item?;
         if !entry.unstaked_triggered && !entry.claimed && now >= entry.unstake_at {
-            due_entries.push(entry);
-            if due_entries.len() >= max_items {
+            due.push(entry);
+            if due.len() >= max_items {
                 break;
             }
         }
     }
-
-    let mut msgs: Vec<CosmosMsg> = Vec::with_capacity(due_entries.len());
-    let mut total_unstaked = Uint128::zero();
-
-    for mut entry in due_entries {
+    if due.is_empty() {
+        return Ok((None, Uint128::zero(), 0));
+    }
+    let validator = due[0].validator.clone();
+    if validator != config.validator {
+        return Err(StdError::generic_err("Validator migration mismatch; exits blocked safely."));
+    }
+    let mut total = Uint128::zero();
+    let count = due.len();
+    let unlocks_at = now.checked_add(config.unbonding_secs)
+        .ok_or_else(|| StdError::generic_err("Unbonding time overflow."))?;
+    for mut entry in due {
+        if entry.validator != validator {
+            return Err(StdError::generic_err("Mixed validator exit batch is unsafe."));
+        }
         entry.unstaked_triggered = true;
+        // Crucial: actual start of undelegation, not burn date + 7 days.
+        entry.unlocks_at = unlocks_at;
+        total = total.checked_add(entry.amount_uluna)
+            .map_err(|_| StdError::generic_err("Exit batch sum overflow."))?;
         REDEMPTIONS.save(storage, entry.token_id, &entry)?;
-        total_unstaked += entry.amount_uluna;
-
-        msgs.push(CosmosMsg::Staking(StakingMsg::Undelegate {
-            validator: entry.validator,
-            amount: Coin {
-                denom: config.denom.clone(),
-                amount: entry.amount_uluna,
-            },
-        }));
     }
 
-    Ok((msgs, total_unstaked))
+    config.total_staked_uluna = config.total_staked_uluna
+        .checked_sub(total)
+        .map_err(|_| StdError::generic_err("Delegated principal accounting underflow."))?;
+    config.pending_unstake_uluna = config.pending_unstake_uluna
+        .checked_sub(total)
+        .map_err(|_| StdError::generic_err("Pending undelegation accounting underflow."))?;
+    config.pending_claim_uluna = config.pending_claim_uluna.checked_add(total)
+        .map_err(|_| StdError::generic_err("Pending unbonding overflow."))?;
+    CONFIG.save(storage, &config)?;
+
+    let batch_id = NEXT_UNBONDING_BATCH.may_load(storage)?.unwrap_or(1);
+    NEXT_UNBONDING_BATCH.save(storage, &batch_id.checked_add(1)
+        .ok_or_else(|| StdError::generic_err("Batch counter overflow."))?)?;
+    UNBONDING_BATCHES.save(storage, batch_id, &unlocks_at)?;
+    Ok((Some(CosmosMsg::Staking(StakingMsg::Undelegate {
+        validator,
+        amount: Coin { denom: config.denom, amount: total },
+    })), total, count))
 }
 
-/// 3. PROCESS DUE UNSTAKES: Gunluk bot veya herhangi biri tarafindan cagrilip 7 gunu dolan cikislari unstake eder
+/// Process due exits independently; failures must never prevent mint or draw.
 fn execute_process_due_unstakes(
     deps: DepsMut,
     env: Env,
     limit: Option<u32>,
 ) -> StdResult<Response> {
-    let mut config = CONFIG.load(deps.storage)?;
     let max_items = limit.unwrap_or(25).min(50) as usize;
-
-    let (msgs, total_unstaked) =
+    let (msg, amount, count) =
         collect_due_unstake_messages(deps.storage, env.block.time.seconds(), max_items)?;
 
-    let count = msgs.len();
-    config.pending_claim_uluna += total_unstaked;
-    CONFIG.save(deps.storage, &config)?;
-
-    Ok(Response::new()
-        .add_messages(msgs)
+    let config = CONFIG.load(deps.storage)?;
+    let response = match msg {
+        Some(msg) => start_reward_flow(deps, &env, &config, Some((msg, Uint128::zero())), None)?,
+        None => Response::new(),
+    };
+    Ok(response
         .add_attribute("action", "process_due_unstakes")
         .add_attribute("processed_count", count.to_string())
-        .add_attribute("total_unstaked_uluna", total_unstaked.to_string()))
+        .add_attribute("total_unstaked_uluna", amount.to_string()))
 }
 
 /// 4. CLAIM REDEMPTION: 28 gun dolduktan sonra iade tutarini sahibine gonderir
@@ -597,6 +746,9 @@ fn execute_claim_redemption(
     }
 
     let now = env.block.time.seconds();
+    if !entry.unstaked_triggered {
+        return Err(StdError::generic_err("The 900-LUNA undelegation has not started."));
+    }
     if now < entry.unlocks_at {
         return Err(StdError::generic_err(format!(
             "Cikis suresi henuz dolmadi. Kalan sure: {} saniye.",
@@ -604,9 +756,17 @@ fn execute_claim_redemption(
         )));
     }
 
-    if !entry.unstaked_triggered {
+    // Redemptions may ONLY spend liquid principal, never any recorded
+    // undistributed staking reward. A slash/shortfall makes a claim fail
+    // closed rather than borrowing the winner's prize money.
+    let reward_reserved = REWARD_POOL.may_load(deps.storage)?.unwrap_or_default();
+    let liquid_balance = deps.querier
+        .query_balance(&env.contract.address, &config.denom)?.amount;
+    let required = reward_reserved.checked_add(entry.amount_uluna)
+        .map_err(|_| StdError::generic_err("Liquid reserve overflow."))?;
+    if liquid_balance < required {
         return Err(StdError::generic_err(
-            "Once 7. gun unstake islemi (process_due_unstakes) tamamlanmalidir.",
+            "Insufficient matured principal; reward funds are protected.",
         ));
     }
 
@@ -635,54 +795,35 @@ fn execute_claim_redemption(
 }
 
 /// Starts one weekly draw, fixes a future Quicknet round, and withdraws staking rewards.
-fn execute_start_draw(mut deps: DepsMut, env: Env) -> StdResult<Response> {
+fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     let mut config = CONFIG.load(deps.storage)?;
     let now = env.block.time.seconds();
-
     if PENDING_DRAW.may_load(deps.storage)?.is_some() {
-        return Err(StdError::generic_err("Onceki cekilis henuz sonuclanmadi."));
+        return Err(StdError::generic_err("Previous draw is still unresolved."));
     }
     if now < config.next_draw_at {
-        return Err(StdError::generic_err(format!("Cekilis zamani henuz gelmedi: {}", config.next_draw_at)));
+        return Err(StdError::generic_err("The weekly draw is not yet due."));
     }
     if config.active_nft_count == 0 {
-        return Err(StdError::generic_err("Cekilis icin en az bir aktif Pass gerekli."));
+        return Err(StdError::generic_err("At least one active Pass is required."));
     }
 
-    let target_time = now.checked_add(DRAND_DELAY_SECS)
-        .ok_or_else(|| StdError::generic_err("Drand target timestamp overflow."))?;
-    let target_round = drand_round_for_timestamp(target_time)?;
+    let target_round = drand_round_for_timestamp(now.checked_add(DRAND_DELAY_SECS)
+        .ok_or_else(|| StdError::generic_err("Drand target timestamp overflow."))?)?;
     let week = config.current_week.checked_add(1)
-        .ok_or_else(|| StdError::generic_err("Week counter overflow."))?;
-
-    let (auto_unstake_msgs, auto_unstaked_total) =
-        collect_due_unstake_messages(deps.storage, now, 5)?;
-    config.pending_claim_uluna += auto_unstaked_total;
+        .ok_or_else(|| StdError::generic_err("Draw week overflow."))?;
     config.next_draw_at = now.saturating_add(DRAW_INTERVAL_SECS);
-
-    // Snapshot the contract's existing liquid funds. Only the increase caused by
-    // the staking-reward withdrawal can become this week's prize.
-    let balance_before = deps
-        .querier
-        .query_balance(&env.contract.address, &config.denom)?
-        .amount;
-
     PENDING_DRAW.save(deps.storage, &PendingDraw {
         week,
         target_round,
         started_at: now,
-        balance_before_withdraw_uluna: balance_before,
+        balance_before_withdraw_uluna: Uint128::zero(),
         withdrawn_staking_rewards_uluna: None,
+        prize_uluna: None,
     })?;
     CONFIG.save(deps.storage, &config)?;
-
-    let withdraw_msg = CosmosMsg::Distribution(DistributionMsg::WithdrawDelegatorReward {
-        validator: config.validator,
-    });
-
-    Ok(Response::new()
-        .add_messages(auto_unstake_msgs)
-        .add_submessage(SubMsg::reply_on_success(withdraw_msg, REPLY_REWARD_WITHDRAW_ID))
+    let response = start_reward_flow(deps, &env, &config, None, Some(week))?;
+    Ok(response
         .add_attribute("action", "start_draw")
         .add_attribute("week", week.to_string())
         .add_attribute("drand_round", target_round.to_string()))
@@ -722,35 +863,66 @@ fn uniform_index(seed: [u8; 32], count: usize) -> StdResult<usize> {
     Err(StdError::generic_err("Uniform index sampling did not converge."))
 }
 
-/// Captures only the funds added by this week's validator-reward withdrawal.
+/// Every staking mutation must pass through one of these two reply stages.
+/// No deposit, unbonded principal, or unsolicited Bank transfer is ever
+/// recorded as a prize merely because it sits in the contract balance.
 #[entry_point]
 pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
-    if msg.id != REPLY_REWARD_WITHDRAW_ID {
-        return Err(StdError::generic_err("Unknown reply ID."));
-    }
-
-    let mut pending = PENDING_DRAW.load(deps.storage)?;
-    if pending.withdrawn_staking_rewards_uluna.is_some() {
-        return Err(StdError::generic_err("Staking rewards were already recorded for this draw."));
-    }
-
     let config = CONFIG.load(deps.storage)?;
-    let balance_after = deps
-        .querier
-        .query_balance(&env.contract.address, &config.denom)?
-        .amount;
+    let current_balance = deps.querier
+        .query_balance(&env.contract.address, &config.denom)?.amount;
 
-    let withdrawn = balance_after
-        .checked_sub(pending.balance_before_withdraw_uluna)
-        .map_err(|_| StdError::generic_err("Contract balance decreased during reward withdrawal."))?;
+    match msg.id {
+        REPLY_REWARD_WITHDRAW_ID => {
+            let context = REWARD_WITHDRAWAL.load(deps.storage)?;
+            let earned = current_balance.checked_sub(context.balance_before_uluna)
+                .map_err(|_| StdError::generic_err("Reward withdrawal balance decreased."))?;
+            let pool = record_reward_delta(deps.storage, earned)?;
+            REWARD_WITHDRAWAL.remove(deps.storage);
 
-    pending.withdrawn_staking_rewards_uluna = Some(withdrawn);
-    PENDING_DRAW.save(deps.storage, &pending)?;
+            if let Some(week) = context.draw_week {
+                let mut pending = PENDING_DRAW.load(deps.storage)?;
+                if pending.week != week || pending.prize_uluna.is_some() {
+                    return Err(StdError::generic_err("Invalid pending reward snapshot."));
+                }
+                pending.withdrawn_staking_rewards_uluna = Some(earned);
+                pending.prize_uluna = Some(pool);
+                PENDING_DRAW.save(deps.storage, &pending)?;
+            }
 
-    Ok(Response::new()
-        .add_attribute("action", "record_staking_rewards")
-        .add_attribute("week", pending.week.to_string())
-        .add_attribute("staking_rewards_uluna", withdrawn.to_string()))
+            let mut response = Response::new()
+                .add_attribute("action", "record_verified_staking_rewards")
+                .add_attribute("new_rewards_uluna", earned.to_string())
+                .add_attribute("reward_pool_uluna", pool.to_string());
+
+            if let Some(mutation_msg) = context.mutation {
+                STAKE_MUTATION.save(deps.storage, &StakeMutationContext {
+                    balance_before_uluna: current_balance,
+                    expected_spend_uluna: context.mutation_spend_uluna,
+                })?;
+                response = response.add_submessage(SubMsg::reply_on_success(
+                    mutation_msg, REPLY_STAKING_MUTATION_ID,
+                ));
+            }
+            Ok(response)
+        }
+        REPLY_STAKING_MUTATION_ID => {
+            let context = STAKE_MUTATION.load(deps.storage)?;
+            let normalized = current_balance.checked_add(context.expected_spend_uluna)
+                .map_err(|_| StdError::generic_err("Staking bank delta overflow."))?;
+            let auto_rewards = normalized.checked_sub(context.balance_before_uluna)
+                .map_err(|_| StdError::generic_err(
+                    "Unexplained bank balance loss during staking mutation.",
+                ))?;
+            let pool = record_reward_delta(deps.storage, auto_rewards)?;
+            STAKE_MUTATION.remove(deps.storage);
+            Ok(Response::new()
+                .add_attribute("action", "reconcile_staking_hook")
+                .add_attribute("automatic_rewards_uluna", auto_rewards.to_string())
+                .add_attribute("reward_pool_uluna", pool.to_string()))
+        }
+        _ => Err(StdError::generic_err("Unknown reply ID.")),
+    }
 }
 
 fn execute_resolve_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult<Response> {
@@ -770,19 +942,28 @@ fn execute_resolve_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult
     }
 
     let randomness = derive_randomness(signature.as_slice());
-    let active_ids: Vec<u64> = ACTIVE_TOKENS
-        .keys(deps.storage, None, None, Order::Ascending)
-        .collect::<StdResult<Vec<u64>>>()?;
-    let index = uniform_index(randomness, active_ids.len())?;
-    let winning_token_id = active_ids[index];
+    let config = CONFIG.load(deps.storage)?;
+    let index = uniform_index(randomness, config.active_nft_count as usize)?;
+    let winning_token_id = ACTIVE_BY_INDEX.load(deps.storage, index as u64)?;
     let winner = nft_contract().tokens
         .load(deps.storage, &winning_token_id.to_string())?
         .owner
         .to_string();
 
-    let mut config = CONFIG.load(deps.storage)?;
-    let prize_uluna = pending.withdrawn_staking_rewards_uluna
-        .ok_or_else(|| StdError::generic_err("Staking rewards have not been recorded for this draw."))?;
+    let mut config = config;
+    let prize_uluna = pending.prize_uluna
+        .ok_or_else(|| StdError::generic_err("Draw reward snapshot not recorded."))?;
+    let tracked_rewards = REWARD_POOL.may_load(deps.storage)?.unwrap_or_default();
+    if prize_uluna > tracked_rewards {
+        return Err(StdError::generic_err("Prize exceeds verified reward pool."));
+    }
+    let liquid_balance = deps.querier
+        .query_balance(&env.contract.address, &config.denom)?.amount;
+    if liquid_balance < tracked_rewards {
+        return Err(StdError::generic_err("Verified rewards are not fully funded."));
+    }
+    REWARD_POOL.save(deps.storage, &tracked_rewards.checked_sub(prize_uluna)
+        .map_err(|_| StdError::generic_err("Reward pool underflow."))?)?;
 
     let record = DrawRecord {
         week: pending.week,
@@ -813,7 +994,9 @@ fn execute_resolve_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult
     Ok(response)
 }
 
-/// 6. UPDATE VALIDATOR: Yonetici validatoru degistirir ve isterse mevcut stake'i 21 gun beklemeden tasir
+/// Avoid breaking per-Pass validator exit rights. Any future migration
+/// of an active delegated pool needs a separately audited multi-validator
+/// ledger and migration procedure.
 fn execute_update_validator(
     deps: DepsMut,
     info: MessageInfo,
@@ -822,33 +1005,21 @@ fn execute_update_validator(
 ) -> StdResult<Response> {
     let mut config = CONFIG.load(deps.storage)?;
     if info.sender.to_string() != config.admin {
-        return Err(StdError::generic_err("Yetkisiz islem: Sadece admin."));
+        return Err(StdError::generic_err("Unauthorized validator update."));
     }
-
-    let validated_new = deps.api.addr_validate(&new_validator)?.to_string();
-    let old_validator = config.validator.clone();
-    config.validator = validated_new.clone();
+    if !config.total_staked_uluna.is_zero()
+        || !config.pending_claim_uluna.is_zero()
+        || !config.pending_unstake_uluna.is_zero()
+        || !config.permanent_pool_uluna.is_zero()
+        || redelegate_uluna.map(|amount| !amount.is_zero()).unwrap_or(false)
+    {
+        return Err(StdError::generic_err(
+            "Validator change/redelegation is disabled while Pass funds exist.",
+        ));
+    }
+    config.validator = deps.api.addr_validate(&new_validator)?.to_string();
     CONFIG.save(deps.storage, &config)?;
-
-    let mut resp = Response::new()
-        .add_attribute("action", "update_validator")
-        .add_attribute("old_validator", &old_validator)
-        .add_attribute("new_validator", &validated_new);
-
-    if let Some(amount) = redelegate_uluna {
-        if !amount.is_zero() && old_validator != validated_new {
-            resp = resp.add_message(CosmosMsg::Staking(StakingMsg::Redelegate {
-                src_validator: old_validator,
-                dst_validator: validated_new,
-                amount: Coin {
-                    denom: config.denom,
-                    amount,
-                },
-            }));
-        }
-    }
-
-    Ok(resp)
+    Ok(Response::new().add_attribute("action", "update_empty_pool_validator"))
 }
 
 /// 7. UPDATE CONFIG: Yonetici tutar, sure veya IPFS URI ayarlarini gunceller
@@ -915,7 +1086,16 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
         config.unbonding_secs = secs;
     }
     if let Some(val) = msg.new_validator {
-        config.validator = deps.api.addr_validate(&val)?.to_string();
+        let updated = deps.api.addr_validate(&val)?.to_string();
+        if updated != config.validator && (
+            !config.total_staked_uluna.is_zero()
+            || !config.pending_unstake_uluna.is_zero()
+            || !config.pending_claim_uluna.is_zero()
+            || !config.permanent_pool_uluna.is_zero()
+        ) {
+            return Err(StdError::generic_err("Cannot migrate validator while Pass funds exist."));
+        }
+        config.validator = updated;
     }
     if let Some(next_draw_at) = msg.new_next_draw_at {
         config.next_draw_at = next_draw_at;
@@ -1007,13 +1187,18 @@ fn build_redemption_response(entry: Option<RedemptionEntry>, now: u64) -> Redemp
     match entry {
         Some(e) if !e.claimed => {
             let seconds_to_unstake = e.unstake_at.saturating_sub(now);
-            let seconds_remaining = e.unlocks_at.saturating_sub(now);
+            let expected_unlock = if e.unstaked_triggered {
+                e.unlocks_at
+            } else {
+                e.unstake_at.saturating_add(21 * 86_400)
+            };
+            let seconds_remaining = expected_unlock.saturating_sub(now);
             let can_trigger_unstake = !e.unstaked_triggered && now >= e.unstake_at;
-            let is_matured = now >= e.unlocks_at;
+            let is_matured = e.unstaked_triggered && now >= e.unlocks_at;
 
             let stage = if is_matured {
                 ExitStage::Matured
-            } else if e.unstaked_triggered || now >= e.unstake_at {
+            } else if e.unstaked_triggered {
                 ExitStage::Unbonding
             } else {
                 ExitStage::ExtraStaking
