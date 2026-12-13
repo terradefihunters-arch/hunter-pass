@@ -85,7 +85,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
             router.staking.setup(storage,StakingInfo{bonded_denom:"uluna".into(),unbonding_time:TERRA_UNBONDING_SECS,apr:Decimal::percent(15)}).unwrap();
             router.staking.add_validator(api,storage,&block,Validator{address:"validator".into(),commission:Decimal::zero(),max_commission:Decimal::one(),max_change_rate:Decimal::one()}).unwrap();
             for owner in [&admin,&alice,&bob,&keeper]{
-                router.bank.init_balance(storage,owner,&coins(2_000_000_000,"uluna")).unwrap();
+                router.bank.init_balance(storage,owner,coins(2_000_000_000,"uluna")).unwrap();
             }
         });
     app.update_block(|b|{b.chain_id="hunter-pass-local".into();b.time=Timestamp::from_seconds(DRAW-2*DAY_SECS);});
