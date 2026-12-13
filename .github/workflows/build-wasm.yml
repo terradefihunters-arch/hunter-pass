@@ -48,6 +48,31 @@ jobs:
             cosmwasm/optimizer:0.16.0 \
             test --locked
 
+      # Independently test the separate development jackpot custody contract.
+      - name: Run jackpot vault unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
+            --workdir /code \
+            --entrypoint cargo \
+            cosmwasm/optimizer:0.16.0 \
+            test --locked --features jackpot-vault
+
+      - name: Compile separate development jackpot vault WASM
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
+            --workdir /code \
+            --env CARGO_TARGET_DIR=/code/target-vault \
+            --entrypoint cargo \
+            cosmwasm/optimizer:0.16.0 \
+            build --locked --release --target wasm32-unknown-unknown --features jackpot-vault
+          test -s contracts/target-vault/wasm32-unknown-unknown/release/hunter_pass.wasm
+
       # 4. CosmWasm sözleşmesini derle ve optimize et
       - name: Build and optimize hunter_pass.wasm
         shell: bash
