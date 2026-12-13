@@ -163,7 +163,13 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     let cfg:Config=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetConfig{}).unwrap();
     assert_eq!(cfg.total_staked_uluna,Uint128::new(360_000_000));
     assert_eq!(cfg.pending_claim_uluna,Uint128::new(90_000_000));
+    let liquid_before=app.wrap().query_balance(p.clone(),"uluna").unwrap().amount;
     app.update_block(|b|{b.time=b.time.plus_seconds(TERRA_UNBONDING_SECS+1);b.height+=1;});
+    // cw-multi-test 0.20.1 processes staking queue against the OLD block
+    // before updating time. An additional block actually releases principal.
+    assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).is_err());
+    app.update_block(|b|{b.height+=1;});
+    assert_eq!(app.wrap().query_balance(p.clone(),"uluna").unwrap().amount,liquid_before+Uint128::new(90_000_000));
     let alice_before=app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount;
     assert!(app.execute_contract(bob.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).is_err());
     app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).unwrap();
