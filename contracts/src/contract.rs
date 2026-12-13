@@ -4,7 +4,7 @@ mod jackpot_vault;
 use cosmwasm_std::{
     entry_point, to_json_binary, BankMsg, Binary, Coin, CosmosMsg, Deps, DepsMut,
     DistributionMsg, Empty, Env, MessageInfo, Order, Reply, Response, StakingMsg, StdError, StdResult,
-    SubMsg, Uint128,
+    SubMsg, Uint128, WasmMsg,
 };
 use cw2::set_contract_version;
 use cw_storage_plus::{Item, Map};
@@ -26,6 +26,13 @@ pub const DEFAULT_EXIT_RETURN_ULUNA: u128 = 90_000_000; // 90 LUNA; 10 retained
 // SubMsg Reply ID
 const REPLY_REWARD_WITHDRAW_ID: u64 = 7;
 const REPLY_STAKING_MUTATION_ID: u64 = 8;
+const REPLY_ERIS_BOND_ID: u64 = 9;
+const REPLY_ERIS_FORWARD_ID: u64 = 10;
+// Published Eris testnet addresses from erisprotocol/contracts-terra README.
+// Their current on-chain availability has NOT been established. Fail closed
+// if the hub/token queries do not match; never use these on mainnet.
+const ERIS_TEST_HUB: &str = "terra1cgurv08h780ygh3a4l2tjtxndksywskxp4mypkazuuazqas5m8kqleeupz";
+const ERIS_TEST_TOKEN: &str = "terra1ucfhdxddqs37lkfpv5lze7lr73lf90jy7zcjppredcxc3v2pgakqppaflr";
 const MAX_UNBONDING_BATCHES: usize = 7;
 const UNSTAKE_BATCH_SPACING_SECS: u64 = 3 * 86_400;
 const DEFAULT_EXTRA_STAKE_SECS: u64 = 4 * 86_400;
@@ -228,6 +235,8 @@ pub enum ExecuteMsg {
 
     // One-time binding by the config admin, after separately instantiating the vault.
     BindJackpotVault { vault: String },
+    HarvestRewards {},
+    ConvertRewards {},
     StartDraw {},
     ResolveDraw { signature: Binary },
 
@@ -270,6 +279,7 @@ pub enum QueryMsg {
 
     GetConfig {},
     GetJackpotVault {},
+    GetRewardReserve {},
     GetPassMetadata { token_id: u64 },
     GetCombinationCount { numbers: [u8; 6] },
     GetNftCounts {},
@@ -325,6 +335,55 @@ pub const PENDING_DRAW: Item<PendingDraw> = Item::new("pending_draw");
 pub const PASS_TERMS: Map<u64, PassTerms> = Map::new("pass_terms");
 /// This ledger contains ONLY verified staking-reward withdrawals, never principal or donations.
 pub const REWARD_POOL: Item<Uint128> = Item::new("reward_pool_v2");
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct ErisConversion {
+    vault: cosmwasm_std::Addr,
+    fee_recipient: cosmwasm_std::Addr,
+    reward_uluna: Uint128,
+    native_before: Uint128,
+    token_before: Uint128,
+    vault_before: Uint128,
+    fee_before: Uint128,
+    minted: Option<Uint128>,
+}
+const ERIS_CONVERSION: Item<ErisConversion> = Item::new("eris_conversion_v1");
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ErisQuery { Config {} }
+#[derive(Serialize, Deserialize)]
+struct ErisConfigResponse { stake_token: String }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ErisExecute { Bond { receiver: Option<String> } }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AmpQuery { Balance { address: String }, Minter {} }
+#[derive(Serialize, Deserialize)]
+struct AmpBalance { balance: Uint128 }
+#[derive(Serialize, Deserialize)]
+struct AmpMinter { minter: String }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AmpExecute { Send { contract: String, amount: Uint128, msg: Binary } }
+fn amp_balance(deps: Deps, address: &cosmwasm_std::Addr) -> StdResult<Uint128> {
+    let b: AmpBalance = deps.querier.query_wasm_smart(ERIS_TEST_TOKEN,
+        &AmpQuery::Balance { address: address.to_string() })?;
+    Ok(b.balance)
+}
+fn ensure_eris_test_chain(env: &Env) -> StdResult<()> {
+    if env.block.chain_id != "pisco-1" {
+        return Err(StdError::generic_err("Eris adapter is Pisco-testnet-only until independent verification."));
+    }
+    Ok(())
+}
+fn check_eris_pair(deps: Deps) -> StdResult<()> {
+    let hub: ErisConfigResponse = deps.querier.query_wasm_smart(ERIS_TEST_HUB, &ErisQuery::Config {})?;
+    let minter: Option<AmpMinter> = deps.querier.query_wasm_smart(ERIS_TEST_TOKEN, &AmpQuery::Minter {})?;
+    if hub.stake_token != ERIS_TEST_TOKEN || minter.map(|m| m.minter).as_deref() != Some(ERIS_TEST_HUB) {
+        return Err(StdError::generic_err("Eris hub/token identity mismatch."));
+    }
+    Ok(())
+}
 pub const REWARD_WITHDRAWAL: Item<RewardWithdrawalContext> = Item::new("reward_withdrawal_v2");
 pub const STAKE_MUTATION: Item<StakeMutationContext> = Item::new("stake_mutation_v2");
 /// One unbonding operation (not one entry per Pass) per batch, with a conservative 7-slot cap.
@@ -486,6 +545,10 @@ pub fn execute(
     info: MessageInfo,
     msg: ExecuteMsg,
 ) -> StdResult<Response> {
+    // No external callbacks may change accounting while a conversion is in flight.
+    if ERIS_CONVERSION.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Reward conversion in progress."));
+    }
     match msg {
         ExecuteMsg::MintPass { numbers } => execute_mint_pass(deps, env, info, numbers),
         ExecuteMsg::DonateAndStake {} => execute_donate_and_stake(deps, env, info),
@@ -527,6 +590,8 @@ pub fn execute(
         // This legacy branch has a single-ID native-LUNA draw. Never run it
         // for numbered passes. A separate audited 6/53 + ampLUNA engine is required.
         ExecuteMsg::BindJackpotVault { vault } => bind_jackpot_vault(deps, env, info, vault),
+        ExecuteMsg::HarvestRewards {} => harvest_rewards(deps, env, info),
+        ExecuteMsg::ConvertRewards {} => convert_rewards(deps, env, info),
         ExecuteMsg::StartDraw {} => {
             if CONFIG.load(deps.storage)?.active_nft_count != 0 {
                 return Err(StdError::generic_err("6/53 draw engine is not implemented in this development contract."));
@@ -548,6 +613,56 @@ pub fn execute(
     }
 }
 
+/// Permissionless harvest; never accepts caller funds or a recipient.
+fn harvest_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
+    ensure_eris_test_chain(&env)?;
+    if !info.funds.is_empty() { return Err(StdError::generic_err("Harvest accepts no funds.")); }
+    let cfg = CONFIG.load(deps.storage)?;
+    if cfg.denom != "uluna" { return Err(StdError::generic_err("Expected uluna.")); }
+    start_reward_flow(deps, &env, &cfg, None, None)
+}
+
+/// Convert only previously verified staking rewards. The bank must cover
+/// every matured redemption in addition to the complete reward ledger.
+fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
+    ensure_eris_test_chain(&env)?;
+    if !info.funds.is_empty() { return Err(StdError::generic_err("Conversion accepts no funds.")); }
+    let cfg = CONFIG.load(deps.storage)?;
+    if cfg.denom != "uluna" { return Err(StdError::generic_err("Expected uluna.")); }
+    let reward = REWARD_POOL.may_load(deps.storage)?.unwrap_or_default();
+    if reward.is_zero() { return Ok(Response::new().add_attribute("action", "no_rewards_to_convert")); }
+    let vault = JACKPOT_VAULT.load(deps.storage)?;
+    let remote: VaultConfigResponse = deps.querier.query_wasm_smart(vault.clone(), &VaultQuery::Config {})?;
+    if remote.principal_contract != env.contract.address || remote.amp_luna_token.as_str() != ERIS_TEST_TOKEN
+        || remote.protocol_fee_bps != 1000
+        || remote.protocol_fee_recipient.as_str() != "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y" {
+        return Err(StdError::generic_err("Vault identity, token or fee config mismatch."));
+    }
+    check_eris_pair(deps.as_ref())?;
+    let native_before = deps.querier.query_balance(&env.contract.address, "uluna")?.amount;
+    let matured = settle_matured_batches(deps.storage, env.block.time.seconds())?;
+    let required = matured.checked_add(reward).map_err(|_| StdError::generic_err("Reserve overflow."))?;
+    if native_before < required {
+        return Err(StdError::generic_err("Insufficient liquid reserve; conversion blocked."));
+    }
+    let context = ErisConversion {
+        vault: vault.clone(), fee_recipient: remote.protocol_fee_recipient.clone(),
+        reward_uluna: reward, native_before,
+        token_before: amp_balance(deps.as_ref(), &env.contract.address)?,
+        vault_before: amp_balance(deps.as_ref(), &vault)?,
+        fee_before: amp_balance(deps.as_ref(), &remote.protocol_fee_recipient)?,
+        minted: None,
+    };
+    ERIS_CONVERSION.save(deps.storage, &context)?;
+    // A failed Bond or forwarding submessage aborts this entire transaction.
+    Ok(Response::new().add_attribute("action", "convert_verified_rewards")
+        .add_submessage(SubMsg::reply_on_success(WasmMsg::Execute {
+            contract_addr: ERIS_TEST_HUB.into(),
+            msg: to_json_binary(&ErisExecute::Bond { receiver: Some(env.contract.address.to_string()) })?,
+            funds: vec![Coin { denom: "uluna".into(), amount: reward }],
+        }, REPLY_ERIS_BOND_ID)))
+}
+
 fn bind_jackpot_vault(deps: DepsMut, env: Env, info: MessageInfo, vault: String) -> StdResult<Response> {
     ensure_development_chain(&env)?;
     let cfg = CONFIG.load(deps.storage)?;
@@ -562,6 +677,12 @@ fn bind_jackpot_vault(deps: DepsMut, env: Env, info: MessageInfo, vault: String)
     if remote.principal_contract != env.contract.address || remote.amp_luna_token == vault
         || vault == env.contract.address || remote.amp_luna_token == env.contract.address {
         return Err(StdError::generic_err("Vault is not configured for this principal contract."));
+    }
+    if env.block.chain_id == "pisco-1" {
+        if remote.amp_luna_token.as_str() != ERIS_TEST_TOKEN {
+            return Err(StdError::generic_err("Expected published Eris testnet token."));
+        }
+        check_eris_pair(deps.as_ref())?;
     }
     if remote.protocol_fee_bps != 1000
         || remote.protocol_fee_recipient.as_str() != "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y"
@@ -1211,6 +1332,55 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
                 .add_attribute("automatic_rewards_uluna", auto_rewards.to_string())
                 .add_attribute("reward_pool_uluna", pool.to_string()))
         }
+        REPLY_ERIS_BOND_ID => {
+            ensure_eris_test_chain(&env)?;
+            let mut ctx = ERIS_CONVERSION.load(deps.storage)?;
+            if ctx.minted.is_some() || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
+                return Err(StdError::generic_err("Unexpected conversion state."));
+            }
+            let expected_native = ctx.native_before.checked_sub(ctx.reward_uluna)
+                .map_err(|_| StdError::generic_err("Reward debit underflow."))?;
+            if current_balance != expected_native {
+                return Err(StdError::generic_err("Eris native debit mismatch."));
+            }
+            let minted = amp_balance(deps.as_ref(), &env.contract.address)?.checked_sub(ctx.token_before)
+                .map_err(|_| StdError::generic_err("ampLUNA balance decreased."))?;
+            if minted.is_zero() { return Err(StdError::generic_err("Eris minted zero ampLUNA.")); }
+            ctx.minted = Some(minted);
+            ERIS_CONVERSION.save(deps.storage, &ctx)?;
+            // All newly minted ampLUNA enters the vault. Its fixed fee hook
+            // sends 10% to the protocol wallet; the remainder stays in jackpot.
+            Ok(Response::new().add_attribute("minted_amp", minted.to_string())
+                .add_submessage(SubMsg::reply_on_success(WasmMsg::Execute {
+                    contract_addr: ERIS_TEST_TOKEN.into(),
+                    msg: to_json_binary(&AmpExecute::Send {
+                        contract: ctx.vault.to_string(), amount: minted, msg: Binary::default(),
+                    })?,
+                    funds: vec![],
+                }, REPLY_ERIS_FORWARD_ID)))
+        }
+        REPLY_ERIS_FORWARD_ID => {
+            ensure_eris_test_chain(&env)?;
+            let ctx = ERIS_CONVERSION.load(deps.storage)?;
+            let minted = ctx.minted.ok_or_else(|| StdError::generic_err("Missing minted amount."))?;
+            let fee = Uint128::new(minted.u128() / 10);
+            let net = minted.checked_sub(fee).map_err(|_| StdError::generic_err("Fee underflow."))?;
+            let expected_vault = ctx.vault_before.checked_add(net).map_err(|_| StdError::generic_err("Vault overflow."))?;
+            let expected_fee = ctx.fee_before.checked_add(fee).map_err(|_| StdError::generic_err("Fee balance overflow."))?;
+            if amp_balance(deps.as_ref(), &env.contract.address)? != ctx.token_before
+                || amp_balance(deps.as_ref(), &ctx.vault)? != expected_vault
+                || amp_balance(deps.as_ref(), &ctx.fee_recipient)? != expected_fee
+                || current_balance != ctx.native_before.checked_sub(ctx.reward_uluna).map_err(|_| StdError::generic_err("Debit underflow."))?
+                || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
+                return Err(StdError::generic_err("Final reward transfer reconciliation failed."));
+            }
+            REWARD_POOL.save(deps.storage, &Uint128::zero())?;
+            ERIS_CONVERSION.remove(deps.storage);
+            Ok(Response::new().add_attribute("action", "reward_conversion_complete")
+                .add_attribute("spent_uluna", ctx.reward_uluna.to_string())
+                .add_attribute("jackpot_added_amp", net.to_string())
+                .add_attribute("protocol_fee_amp", fee.to_string()))
+        }
         _ => Err(StdError::generic_err("Unknown reply ID.")),
     }
 }
@@ -1391,6 +1561,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
 
         QueryMsg::GetConfig {} => to_json_binary(&CONFIG.load(deps.storage)?),
         QueryMsg::GetJackpotVault {} => to_json_binary(&JACKPOT_VAULT.may_load(deps.storage)?),
+        QueryMsg::GetRewardReserve {} => to_json_binary(&REWARD_POOL.may_load(deps.storage)?.unwrap_or_default()),
         QueryMsg::GetPassMetadata { token_id } => to_json_binary(&PassMetadataResponse {
             token_id,
             metadata: PASS_METADATA.load(deps.storage, token_id)?,
