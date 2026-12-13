@@ -244,13 +244,13 @@
         <div class="font-mono font-bold text-xl sm:text-3xl text-white tabular-nums">
           <span id="stat-active-nfts">142</span> <span class="text-xs sm:text-sm font-sans font-semibold text-zinc-400">Passes</span>
         </div>
-        <p class="text-xs text-zinc-500 mt-1.5">1 Pass = 1 weekly draw entry</p>
+        <p class="text-xs text-zinc-500 mt-1.5">Every active Pass participates weekly</p>
       </div>
 
       <!-- Card 3: Weekly Prize -->
       <div class="bg-gradient-to-br from-[#17140E] to-cardDark gold-border-strong luxury-glow rounded-2xl p-4 sm:p-5 shadow-goldGlow transition">
         <div class="flex items-center justify-between gap-2 text-xs text-amber-300 mb-2">
-          <span>Weekly Prize</span>
+          <span>Weekly Staking Prize</span>
           <span class="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 font-mono text-[11px]">Live Pool</span>
         </div>
         <div class="font-mono font-bold text-xl sm:text-3xl gold-text tabular-nums">
@@ -318,8 +318,8 @@
                 <span class="font-mono font-bold text-white">1,000 LUNA</span>
               </div>
               <div class="flex items-center justify-between gap-2">
-                <span class="text-zinc-400">Draw Chance:</span>
-                <span class="font-medium text-amber-300 text-right">1 Pass = 1 Draw Entry</span>
+                <span class="text-zinc-400">Weekly Participation:</span>
+                <span class="font-medium text-amber-300 text-right">Equal chance per Pass</span>
               </div>
               <div class="flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5">
                 <span class="text-zinc-400">Your Balance:</span>
@@ -407,12 +407,13 @@
         <div id="redemption-card" class="hidden bg-cardDark gold-border rounded-2xl p-4 sm:p-5 shadow-luxury space-y-3.5">
           <div class="flex items-center justify-between gap-2">
             <div>
-              <h2 class="font-display font-bold text-sm sm:text-base text-white tracking-wide">Estimated 25–28-Day Redemption Queue (900 LUNA)</h2>
+              <h2 class="font-display font-bold text-sm sm:text-base text-white tracking-wide">Estimated 25–25–28-Day Estimated Redemption Queue (900 LUNA)</h2>
               <p class="text-[11px] text-zinc-400">4–7 Days Until Batch Unstake + 21 Days Unbonding</p>
             </div>
             <span class="font-mono text-xs text-emerald-400 shrink-0">900 LUNA</span>
           </div>
 
+          <p class="text-xs text-zinc-400">Claim when unbonding is complete. Unclaimed principal stays reserved for its owner and never funds prizes.</p>
           <div id="redemption-list" class="space-y-2.5">
             <!-- Populated by JS -->
           </div>
@@ -426,7 +427,7 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="font-display font-bold text-base sm:text-lg text-white tracking-wide">Recent Winners</h2>
-          <p class="text-xs text-zinc-400">Weekly prize is sent automatically to the winning Pass holder’s wallet</p>
+          <p class="text-xs text-zinc-400">Only net staking rewards fund the weekly prize. Principal, unbonding funds and unclaimed redemptions are never included. The prize is sent to the winning Pass holder’s wallet.</p>
         </div>
         <span class="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/20 font-mono text-xs text-amber-300">
           Terra • phoenix-1
@@ -786,7 +787,7 @@
       state.walletBalance -= 1000;
       state.totalStakedLuna += 1000;
       state.totalActiveNfts += 1;
-      state.weeklyPrize += 2.60;
+      // Mint principal does not increase accrued rewards.
       state.nextTokenId += 1;
       state.ownedPasses.unshift({ id: mintedId });
 
@@ -800,8 +801,8 @@
     function exitHunterPass(passId) {
       state.ownedPasses = state.ownedPasses.filter(p => p.id !== passId);
       state.totalActiveNfts = Math.max(1, state.totalActiveNfts - 1);
-      state.totalStakedLuna = Math.max(1000, state.totalStakedLuna - 900);
-      state.weeklyPrize = Math.max(2.60, state.weeklyPrize - 2.34);
+      // Principal remains staked until the simulated undelegation.
+      // Burning a Pass does not change accrued staking rewards.
       state.redemptions.unshift({
         id: passId,
         daysElapsed: 1,
@@ -823,6 +824,8 @@
       if (target.daysElapsed < target.totalDays) {
         target.daysElapsed = target.totalDays;
         target.unstakeTriggered = true;
+        state.totalStakedLuna = Math.max(0, state.totalStakedLuna - target.amount);
+        renderMetricsAndOdds();
         renderWalletAndPasses();
         showToast(`Demo: Hunter Pass #${formatId(passId)} reached Day 28/28. Actual chain exit requires completed unbonding.`);
         return;
@@ -841,6 +844,8 @@
 
     function simulateWeeklyDraw() {
       const weeklyPrize = state.weeklyPrize;
+      if (weeklyPrize <= 0) { showToast('No simulated staking rewards available.'); return; }
+      state.weeklyPrize = 0;
       const nextWeek = state.pastDraws[0].week + 1;
 
       const userIds = state.walletConnected ? state.ownedPasses.map(p => p.id) : [];
@@ -869,7 +874,7 @@
       });
 
       if (isUserWinner) {
-        state.walletBalance += Math.round(weeklyPrize);
+        state.walletBalance += weeklyPrize;
         renderWalletAndPasses();
       }
 
