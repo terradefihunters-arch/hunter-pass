@@ -2137,3 +2137,41 @@ mod hunter_653_regression_tests {
         assert!(ensure_development_chain(&env).is_err());
     }
 }
+
+#[cfg(test)]
+mod vault_binding_tests {
+    use super::*;
+    use cosmwasm_std::{ContractResult, SystemResult, WasmQuery, from_json};
+    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
+    #[test]
+    fn only_admin_can_bind_matching_vault_once() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "hunter-pass-local".into();
+        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            admin: None, validator: "validator".into(), denom: None,
+            nft_name: None, nft_symbol: None, base_token_uri: None,
+            entry_deposit_uluna: None, exit_return_uluna: None,
+            extra_stake_secs: None, unbonding_secs: None,
+        }).unwrap();
+        let principal = env.contract.address.clone();
+        deps.querier.update_wasm(move |q| match q {
+            WasmQuery::Smart { contract_addr, .. } => {
+                let cfg = VaultConfigResponse {
+                    principal_contract: if contract_addr == "correctvault" { principal.clone() }
+                        else { cosmwasm_std::Addr::unchecked("anotherprincipal") },
+                    amp_luna_token: cosmwasm_std::Addr::unchecked("amplunatest"),
+                };
+                SystemResult::Ok(ContractResult::Ok(to_json_binary(&cfg).unwrap()))
+            }
+            _ => panic!("Unexpected query"),
+        });
+        let bind = |vault: &str| ExecuteMsg::BindJackpotVault { vault: vault.into() };
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), bind("correctvault")).is_err());
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("wrongvault")).is_err());
+        execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("correctvault")).unwrap();
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("correctvault")).is_err());
+        let result: Option<cosmwasm_std::Addr> = from_json(query(deps.as_ref(), env, QueryMsg::GetJackpotVault {}).unwrap()).unwrap();
+        assert_eq!(result.unwrap().as_str(), "correctvault");
+    }
+}
