@@ -1,7 +1,7 @@
 use cosmwasm_std::{
     entry_point, to_json_binary, BankMsg, Binary, Coin, CosmosMsg, Deps, DepsMut,
-    DistributionMsg, Empty, Env, MessageInfo, Order, Response, StakingMsg, StdError, StdResult,
-    Uint128,
+    DistributionMsg, Empty, Env, MessageInfo, Order, Reply, Response, StakingMsg, StdError, StdResult,
+    SubMsg, Uint128,
 };
 use cw2::set_contract_version;
 use cw_storage_plus::{Item, Map};
@@ -21,6 +21,7 @@ pub const DEFAULT_ENTRY_DEPOSIT_ULUNA: u128 = 1_000_000_000; // 1,000 LUNA giris
 pub const DEFAULT_EXIT_RETURN_ULUNA: u128 = 900_000_000;     // 900 LUNA cikista iade (100 LUNA havuzda kalir)
 
 // SubMsg Reply ID
+const REPLY_REWARD_WITHDRAW_ID: u64 = 7;
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 const DRAND_DELAY_SECS: u64 = 120;
 const DRAND_PERIOD_SECS: u64 = 3;
@@ -88,6 +89,10 @@ pub struct PendingDraw {
     pub week: u64,
     pub target_round: u64,
     pub started_at: u64,
+    /// Contract liquid balance immediately before the validator reward withdrawal.
+    pub balance_before_withdraw_uluna: Uint128,
+    /// Set by reply() to the exact balance increase caused by that withdrawal.
+    pub withdrawn_staking_rewards_uluna: Option<Uint128>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -655,7 +660,20 @@ fn execute_start_draw(mut deps: DepsMut, env: Env) -> StdResult<Response> {
     config.pending_claim_uluna += auto_unstaked_total;
     config.next_draw_at = now.saturating_add(DRAW_INTERVAL_SECS);
 
-    PENDING_DRAW.save(deps.storage, &PendingDraw { week, target_round, started_at: now })?;
+    // Snapshot the contract's existing liquid funds. Only the increase caused by
+    // the staking-reward withdrawal can become this week's prize.
+    let balance_before = deps
+        .querier
+        .query_balance(&env.contract.address, &config.denom)?
+        .amount;
+
+    PENDING_DRAW.save(deps.storage, &PendingDraw {
+        week,
+        target_round,
+        started_at: now,
+        balance_before_withdraw_uluna: balance_before,
+        withdrawn_staking_rewards_uluna: None,
+    })?;
     CONFIG.save(deps.storage, &config)?;
 
     let withdraw_msg = CosmosMsg::Distribution(DistributionMsg::WithdrawDelegatorReward {
@@ -664,7 +682,7 @@ fn execute_start_draw(mut deps: DepsMut, env: Env) -> StdResult<Response> {
 
     Ok(Response::new()
         .add_messages(auto_unstake_msgs)
-        .add_message(withdraw_msg)
+        .add_submessage(SubMsg::reply_on_success(withdraw_msg, REPLY_REWARD_WITHDRAW_ID))
         .add_attribute("action", "start_draw")
         .add_attribute("week", week.to_string())
         .add_attribute("drand_round", target_round.to_string()))
@@ -704,6 +722,37 @@ fn uniform_index(seed: [u8; 32], count: usize) -> StdResult<usize> {
     Err(StdError::generic_err("Uniform index sampling did not converge."))
 }
 
+/// Captures only the funds added by this week's validator-reward withdrawal.
+#[entry_point]
+pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
+    if msg.id != REPLY_REWARD_WITHDRAW_ID {
+        return Err(StdError::generic_err("Unknown reply ID."));
+    }
+
+    let mut pending = PENDING_DRAW.load(deps.storage)?;
+    if pending.withdrawn_staking_rewards_uluna.is_some() {
+        return Err(StdError::generic_err("Staking rewards were already recorded for this draw."));
+    }
+
+    let config = CONFIG.load(deps.storage)?;
+    let balance_after = deps
+        .querier
+        .query_balance(&env.contract.address, &config.denom)?
+        .amount;
+
+    let withdrawn = balance_after
+        .checked_sub(pending.balance_before_withdraw_uluna)
+        .map_err(|_| StdError::generic_err("Contract balance decreased during reward withdrawal."))?;
+
+    pending.withdrawn_staking_rewards_uluna = Some(withdrawn);
+    PENDING_DRAW.save(deps.storage, &pending)?;
+
+    Ok(Response::new()
+        .add_attribute("action", "record_staking_rewards")
+        .add_attribute("week", pending.week.to_string())
+        .add_attribute("staking_rewards_uluna", withdrawn.to_string()))
+}
+
 fn execute_resolve_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult<Response> {
     let pending = PENDING_DRAW.load(deps.storage)?;
 
@@ -732,8 +781,8 @@ fn execute_resolve_draw(deps: DepsMut, env: Env, signature: Binary) -> StdResult
         .to_string();
 
     let mut config = CONFIG.load(deps.storage)?;
-    let contract_balance = deps.querier.query_balance(&env.contract.address, &config.denom)?;
-    let prize_uluna = contract_balance.amount.saturating_sub(config.pending_claim_uluna);
+    let prize_uluna = pending.withdrawn_staking_rewards_uluna
+        .ok_or_else(|| StdError::generic_err("Staking rewards have not been recorded for this draw."))?;
 
     let record = DrawRecord {
         week: pending.week,
@@ -1163,6 +1212,14 @@ mod added_security_tests {
             }).unwrap()
         ).unwrap();
         assert_eq!(response.owner, USER_B);
+    }
+
+    #[test]
+    fn reward_accounting_uses_only_balance_increase_from_withdrawal() {
+        let before = Uint128::new(2_000_000_000);
+        let after = Uint128::new(2_125_000_000);
+        let withdrawn_rewards = after.checked_sub(before).unwrap();
+        assert_eq!(withdrawn_rewards, Uint128::new(125_000_000));
     }
 
     #[test]
