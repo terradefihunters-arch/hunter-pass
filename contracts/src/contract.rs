@@ -1,6 +1,4 @@
-#[cfg(feature = "jackpot-vault")]
-mod jackpot_vault;
-#[cfg(all(test, feature = "jackpot-vault"))]
+#[cfg(test)]
 mod integration_tests;
 
 use cosmwasm_std::{
@@ -238,8 +236,8 @@ pub enum ExecuteMsg {
     ProcessDueUnstakes { limit: Option<u32> },
     ClaimRedemption { token_id: u64 },
 
-    // One-time binding by the config admin, after separately instantiating the vault.
-    BindJackpotVault { vault: String },
+    Receive(cw20::Cw20ReceiveMsg),
+    SyncDonations {},
     HarvestRewards {},
     ConvertRewards {},
     StartDraw {},
@@ -284,7 +282,7 @@ pub enum QueryMsg {
     Minter {},
 
     GetConfig {},
-    GetJackpotVault {},
+    JackpotBalance {},
     GetRewardReserve {},
     GetPassMetadata { token_id: u64 },
     GetCombinationCount { numbers: [u8; 6] },
@@ -324,9 +322,10 @@ pub struct DrawsResponse {
 pub const CONFIG: Item<Config> = Item::new("config");
 // Only instances created with this exact storage layout may use compatible migration.
 const STORAGE_LAYOUT: Item<u32> = Item::new("principal_storage_layout");
-const LAYOUT_VERSION: u32 = 1;
+const LAYOUT_VERSION: u32 = 2;
 const OWNER_EXITS: Map<(&str, u64), ()> = Map::new("owner_unclaimed_exits");
-const JACKPOT_VAULT: Item<cosmwasm_std::Addr> = Item::new("jackpot_vault_address");
+const ACCOUNTED_AMP: Item<Uint128> = Item::new("single_contract_jackpot");
+const PROTOCOL_FEE_RECIPIENT: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
 const MATCHING_NFTS: Map<(u64, u64), ()> = Map::new("matching_nfts_653");
 const DRAW_POT: Item<Uint128> = Item::new("draw_pot_amp");
 const PAYOUT: Item<NumberDraw> = Item::new("number_draw_payout");
@@ -344,36 +343,75 @@ pub struct NumberDraw {
     pub paid_amp: Uint128,
     pub last_token_id: Option<u64>,
 }
-#[derive(Serialize, Deserialize)]
-struct VaultBalanceResponse {
-    available_amp_luna: Uint128,
-    reserved_amp_luna: Uint128,
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct JackpotBalanceResponse {
+    pub amp_luna_balance: Uint128,
+    pub token: cosmwasm_std::Addr,
+    pub available_amp_luna: Uint128,
+    pub reserved_amp_luna: Uint128,
+    pub unallocated_amp_luna: Uint128,
+    pub settlement_enabled: bool,
+    pub protocol_fee_recipient: String,
+    pub protocol_fee_bps: u16,
 }
-#[derive(Serialize, Deserialize)]
-struct WinnerPayment { token_id: u64, recipient: String }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum VaultExecute {
-    ReserveDraw { week: u64, expected_pot: Uint128 },
-    SetWinners { week: u64, winner_count: u64 },
-    PayBatch { week: u64, winners: Vec<WinnerPayment> },
+pub enum ReceiveHook { DonateJackpot {} }
+fn amp_transfer(recipient: String, amount: Uint128) -> StdResult<WasmMsg> {
+    Ok(WasmMsg::Execute {
+        contract_addr: ERIS_MAINNET_TOKEN.into(),
+        msg: to_json_binary(&AmpExecute::Transfer { recipient, amount })?,
+        funds: vec![],
+    })
 }
-fn vault_message(vault: &cosmwasm_std::Addr, msg: &VaultExecute) -> StdResult<WasmMsg> {
-    Ok(WasmMsg::Execute { contract_addr: vault.to_string(), msg: to_json_binary(msg)?, funds: vec![] })
+fn jackpot_balance(deps: Deps, env: &Env) -> StdResult<JackpotBalanceResponse> {
+    let accounted = ACCOUNTED_AMP.load(deps.storage)?;
+    let actual = amp_balance(deps, &env.contract.address)?;
+    let reserved = if let Some(draw) = PAYOUT.may_load(deps.storage)? {
+        draw.share_amp.checked_mul(Uint128::from(draw.winner_count.checked_sub(draw.processed)
+            .ok_or_else(|| StdError::generic_err("Invalid payout count."))?))?
+    } else { DRAW_POT.may_load(deps.storage)?.unwrap_or_default() };
+    Ok(JackpotBalanceResponse {
+        amp_luna_balance: actual, token: cosmwasm_std::Addr::unchecked(ERIS_MAINNET_TOKEN),
+        available_amp_luna: accounted.checked_sub(reserved)?,
+        reserved_amp_luna: reserved, unallocated_amp_luna: actual.checked_sub(accounted)?,
+        settlement_enabled: true, protocol_fee_recipient: PROTOCOL_FEE_RECIPIENT.into(),
+        protocol_fee_bps: 1000,
+    })
+}
+fn ensure_inflows_open(deps: Deps, env: &Env) -> StdResult<()> {
+    let cfg = CONFIG.load(deps.storage)?;
+    if PENDING_DRAW.may_load(deps.storage)?.is_some() || env.block.time.seconds() >= cfg.next_draw_at {
+        return Err(StdError::generic_err("Jackpot cutoff; retry after settlement."));
+    }
+    Ok(())
+}
+fn receive_donation(deps: DepsMut, env: Env, info: MessageInfo, receive: cw20::Cw20ReceiveMsg) -> StdResult<Response> {
+    no_draw_funds(&info)?;
+    if info.sender.as_str() != ERIS_MAINNET_TOKEN || receive.amount.is_zero() {
+        return Err(StdError::generic_err("Only ampLUNA CW20 donations accepted."));
+    }
+    let donor = deps.api.addr_validate(&receive.sender)?;
+    if donor == env.contract.address { return Err(StdError::generic_err("Self donation rejected.")); }
+    let _: ReceiveHook = cosmwasm_std::from_json(&receive.msg)?;
+    ensure_inflows_open(deps.as_ref(), &env)?;
+    let updated = ACCOUNTED_AMP.load(deps.storage)?.checked_add(receive.amount)?;
+    if amp_balance(deps.as_ref(), &env.contract.address)? < updated {
+        return Err(StdError::generic_err("Donation balance mismatch."));
+    }
+    ACCOUNTED_AMP.save(deps.storage, &updated)?;
+    Ok(Response::new().add_attribute("action", "donate_jackpot").add_attribute("amount_amp", receive.amount.to_string()))
+}
+fn sync_donations(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Response> {
+    no_draw_funds(&info)?;
+    ensure_inflows_open(deps.as_ref(), &env)?;
+    let balance = jackpot_balance(deps.as_ref(), &env)?;
+    ACCOUNTED_AMP.save(deps.storage, &balance.amp_luna_balance)?;
+    Ok(Response::new().add_attribute("action", "sync_donations").add_attribute("amount_amp", balance.unallocated_amp_luna.to_string()))
 }
 fn no_draw_funds(info: &MessageInfo) -> StdResult<()> {
     if !info.funds.is_empty() { return Err(StdError::generic_err("Draw operations accept no funds.")); }
     Ok(())
-}
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum VaultQuery { Config {}, JackpotBalance {} }
-#[derive(Serialize, Deserialize)]
-struct VaultConfigResponse {
-    principal_contract: cosmwasm_std::Addr,
-    amp_luna_token: cosmwasm_std::Addr,
-    protocol_fee_recipient: cosmwasm_std::Addr,
-    protocol_fee_bps: u16,
 }
 pub const ACTIVE_TOKENS: Map<u64, ()> = Map::new("active_tokens");
 pub const REDEMPTIONS: Map<u64, RedemptionEntry> = Map::new("redemptions");
@@ -389,12 +427,9 @@ pub const PASS_TERMS: Map<u64, PassTerms> = Map::new("pass_terms");
 pub const REWARD_POOL: Item<Uint128> = Item::new("reward_pool_v2");
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct ErisConversion {
-    vault: cosmwasm_std::Addr,
-    fee_recipient: cosmwasm_std::Addr,
     reward_uluna: Uint128,
     native_before: Uint128,
     token_before: Uint128,
-    vault_before: Uint128,
     fee_before: Uint128,
     minted: Option<Uint128>,
 }
@@ -416,7 +451,7 @@ struct AmpBalance { balance: Uint128 }
 struct AmpMinter { minter: String }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum AmpExecute { Send { contract: String, amount: Uint128, msg: Binary } }
+enum AmpExecute { Transfer { recipient: String, amount: Uint128 } }
 fn amp_balance(deps: Deps, address: &cosmwasm_std::Addr) -> StdResult<Uint128> {
     let b: AmpBalance = deps.querier.query_wasm_smart(ERIS_MAINNET_TOKEN,
         &AmpQuery::Balance { address: address.to_string() })?;
@@ -515,7 +550,7 @@ fn nft_contract() -> HunterPassNft {
     Cw721ContractBase::default()
 }
 
-#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
+#[entry_point]
 pub fn instantiate(
     mut deps: DepsMut,
     env: Env,
@@ -577,6 +612,8 @@ pub fn instantiate(
     CONFIG.save(deps.storage, &config)?;
     REWARD_POOL.save(deps.storage, &Uint128::zero())?;
     STORAGE_LAYOUT.save(deps.storage, &LAYOUT_VERSION)?;
+    ACCOUNTED_AMP.save(deps.storage, &Uint128::zero())?;
+    if env.block.chain_id == "phoenix-1" { check_eris_pair(deps.as_ref())?; }
     NEXT_UNBONDING_BATCH.save(deps.storage, &1)?;
     MATURED_PRINCIPAL.save(deps.storage, &Uint128::zero())?;
 
@@ -599,7 +636,7 @@ pub fn instantiate(
         .add_attribute("validator", validator))
 }
 
-#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
+#[entry_point]
 pub fn execute(
     deps: DepsMut,
     env: Env,
@@ -649,8 +686,8 @@ pub fn execute(
 
         ExecuteMsg::ProcessDueUnstakes { limit } => execute_process_due_unstakes(deps, env, limit),
         ExecuteMsg::ClaimRedemption { token_id } => execute_claim_redemption(deps, env, info, token_id),
-        // Draw settlement uses a fixed Quicknet round and a separate ampLUNA vault.
-        ExecuteMsg::BindJackpotVault { vault } => bind_jackpot_vault(deps, env, info, vault),
+        ExecuteMsg::Receive(receive) => receive_donation(deps, env, info, receive),
+        ExecuteMsg::SyncDonations {} => sync_donations(deps, env, info),
         ExecuteMsg::HarvestRewards {} => harvest_rewards(deps, env, info),
         ExecuteMsg::ConvertRewards {} => convert_rewards(deps, env, info),
         ExecuteMsg::StartDraw {} => {
@@ -696,13 +733,8 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
     if cfg.denom != "uluna" { return Err(StdError::generic_err("Expected uluna.")); }
     let reward = REWARD_POOL.may_load(deps.storage)?.unwrap_or_default();
     if reward.is_zero() { return Ok(Response::new().add_attribute("action", "no_rewards_to_convert")); }
-    let vault = JACKPOT_VAULT.load(deps.storage)?;
-    let remote: VaultConfigResponse = deps.querier.query_wasm_smart(vault.clone(), &VaultQuery::Config {})?;
-    if remote.principal_contract != env.contract.address || remote.amp_luna_token.as_str() != ERIS_MAINNET_TOKEN
-        || remote.protocol_fee_bps != 1000
-        || remote.protocol_fee_recipient.as_str() != "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y" {
-        return Err(StdError::generic_err("Vault identity, token or fee config mismatch."));
-    }
+    ensure_inflows_open(deps.as_ref(), &env)?;
+    jackpot_balance(deps.as_ref(), &env)?;
     check_eris_pair(deps.as_ref())?;
     let native_before = deps.querier.query_balance(&env.contract.address, "uluna")?.amount;
     let matured = settle_matured_batches(deps.storage, env.block.time.seconds())?;
@@ -711,11 +743,9 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
         return Err(StdError::generic_err("Insufficient liquid reserve; conversion blocked."));
     }
     let context = ErisConversion {
-        vault: vault.clone(), fee_recipient: remote.protocol_fee_recipient.clone(),
         reward_uluna: reward, native_before,
         token_before: amp_balance(deps.as_ref(), &env.contract.address)?,
-        vault_before: amp_balance(deps.as_ref(), &vault)?,
-        fee_before: amp_balance(deps.as_ref(), &remote.protocol_fee_recipient)?,
+        fee_before: amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(PROTOCOL_FEE_RECIPIENT))?,
         minted: None,
     };
     ERIS_CONVERSION.save(deps.storage, &context)?;
@@ -728,37 +758,6 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
         }, REPLY_ERIS_BOND_ID)))
 }
 
-fn bind_jackpot_vault(deps: DepsMut, env: Env, info: MessageInfo, vault: String) -> StdResult<Response> {
-    ensure_development_chain(&env)?;
-    let cfg = CONFIG.load(deps.storage)?;
-    if info.sender.as_str() != cfg.admin.as_str() || !info.funds.is_empty() {
-        return Err(StdError::generic_err("Only the config admin can bind a vault without funds."));
-    }
-    if JACKPOT_VAULT.may_load(deps.storage)?.is_some() {
-        return Err(StdError::generic_err("Jackpot vault is already bound."));
-    }
-    let vault = deps.api.addr_validate(&vault)?;
-    let remote: VaultConfigResponse = deps.querier.query_wasm_smart(vault.clone(), &VaultQuery::Config {})?;
-    if remote.principal_contract != env.contract.address || remote.amp_luna_token == vault
-        || vault == env.contract.address || remote.amp_luna_token == env.contract.address {
-        return Err(StdError::generic_err("Vault is not configured for this principal contract."));
-    }
-    if env.block.chain_id == "phoenix-1" {
-        if remote.amp_luna_token.as_str() != ERIS_MAINNET_TOKEN {
-            return Err(StdError::generic_err("Expected published Eris mainnet token."));
-        }
-        check_eris_pair(deps.as_ref())?;
-    }
-    if remote.protocol_fee_bps != 1000
-        || remote.protocol_fee_recipient.as_str() != "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y"
-        || remote.protocol_fee_recipient == env.contract.address
-        || remote.protocol_fee_recipient == vault
-        || remote.protocol_fee_recipient == remote.amp_luna_token {
-        return Err(StdError::generic_err("Vault must use the fixed 10% protocol fee and a distinct recipient."));
-    }
-    JACKPOT_VAULT.save(deps.storage, &vault)?;
-    Ok(Response::new().add_attribute("action", "bind_jackpot_vault").add_attribute("vault", vault.as_str()))
-}
 fn execute_cw721_action(
     deps: DepsMut,
     env: Env,
@@ -988,7 +987,7 @@ fn start_reward_flow(
     };
 
     let delegation = deps.querier.query_delegation(&env.contract.address, &config.validator)?;
-    if delegation.is_some() {
+    if delegation.as_ref().map(|d| d.accumulated_rewards.iter().any(|coin| coin.denom == config.denom && !coin.amount.is_zero())).unwrap_or(false) {
         REWARD_WITHDRAWAL.save(deps.storage, &RewardWithdrawalContext {
             balance_before_uluna: balance,
             mutation: mutation_msg,
@@ -1273,8 +1272,7 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     // Fixed beacon round from the scheduled Sunday, not the keeper's arrival time.
     let target_round = drand_round_for_timestamp(scheduled.checked_add(DRAND_DELAY_SECS)
         .ok_or_else(|| StdError::generic_err("Drand target timestamp overflow."))?)?;
-    let vault = JACKPOT_VAULT.load(deps.storage)?;
-    let balance: VaultBalanceResponse = deps.querier.query_wasm_smart(vault.clone(), &VaultQuery::JackpotBalance {})?;
+    let balance = jackpot_balance(deps.as_ref(), &env)?;
     if !balance.reserved_amp_luna.is_zero() { return Err(StdError::generic_err("Vault still has reserved funds.")); }
     PENDING_DRAW.save(deps.storage, &PendingDraw {
         week,
@@ -1289,7 +1287,6 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     // starts late. The vault excludes unsynchronized CW20 transfers.
     DRAW_POT.save(deps.storage, &balance.available_amp_luna)?;
     Ok(Response::new()
-        .add_message(vault_message(&vault, &VaultExecute::ReserveDraw { week, expected_pot: balance.available_amp_luna })?)
         .add_attribute("action", "start_draw")
         .add_attribute("week", week.to_string())
         .add_attribute("drand_round", target_round.to_string()))
@@ -1341,13 +1338,11 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, signature: Binary) -> St
     let combo = combination_key(numbers)?;
     let winner_count = COMBINATION_COUNTS.may_load(deps.storage, combo)?.unwrap_or_default();
     let (share, _) = split_jackpot(pot, winner_count)?;
-    let vault = JACKPOT_VAULT.load(deps.storage)?;
     let mut draw = NumberDraw {
         week: pending.week, target_round: pending.target_round, numbers, pot_amp: pot,
         winner_count, share_amp: share, processed: 0, paid_amp: Uint128::zero(), last_token_id: None,
     };
     let response = Response::new()
-        .add_message(vault_message(&vault, &VaultExecute::SetWinners { week: draw.week, winner_count })?)
         .add_attribute("action", "verify_number_draw")
         .add_attribute("week", draw.week.to_string())
         .add_attribute("numbers", numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
@@ -1376,8 +1371,10 @@ fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
     if ids.is_empty() || ids.len() as u64 > remaining || (ids.len() as u64) < remaining.min(PAYOUT_BATCH_SIZE as u64) {
         return Err(StdError::generic_err("Winner index mismatch."));
     }
-    let vault = JACKPOT_VAULT.load(deps.storage)?;
-    let mut winners = Vec::with_capacity(ids.len());
+    let balance = jackpot_balance(deps.as_ref(), &env)?;
+    let mut accounted = ACCOUNTED_AMP.load(deps.storage)?;
+    let mut response = Response::new().add_attribute("action", "process_payouts");
+    if balance.reserved_amp_luna > accounted { return Err(StdError::generic_err("Insufficient prize reserve.")); }
     for id in ids {
         if ACTIVE_TOKENS.may_load(deps.storage, id)?.is_none()
             || PASS_METADATA.load(deps.storage, id)?.numbers != draw.numbers {
@@ -1385,17 +1382,17 @@ fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
         }
         // Ownership cannot change from the cutoff until the last batch.
         let token = nft_contract().tokens.load(deps.storage, &id.to_string())?;
-        if token.owner != vault {
+        if token.owner != env.contract.address {
+            accounted = accounted.checked_sub(draw.share_amp)?;
             draw.paid_amp = draw.paid_amp.checked_add(draw.share_amp)?;
+            response = response.add_message(amp_transfer(token.owner.to_string(), draw.share_amp)?);
         }
-        winners.push(WinnerPayment { token_id: id, recipient: token.owner.to_string() });
         draw.last_token_id = Some(id);
         draw.processed = draw.processed.checked_add(1)
             .ok_or_else(|| StdError::generic_err("Payout count overflow."))?;
     }
-    let response = Response::new()
-        .add_message(vault_message(&vault, &VaultExecute::PayBatch { week: draw.week, winners })?)
-        .add_attribute("action", "process_payouts")
+    ACCOUNTED_AMP.save(deps.storage, &accounted)?;
+    let response = response
         .add_attribute("processed", draw.processed.to_string())
         .add_attribute("paid_amp", draw.paid_amp.to_string());
     if draw.processed == draw.winner_count { finish_number_draw(deps.storage, &draw)?; }
@@ -1457,10 +1454,30 @@ fn split_jackpot(pot: Uint128, winners: u64) -> StdResult<(Uint128, Uint128)> {
     let paid = share.checked_mul(n).map_err(|_| StdError::generic_err("Prize overflow."))?;
     Ok((share, pot.checked_sub(paid).map_err(|_| StdError::generic_err("Prize underflow."))?))
 }
+fn finish_conversion(deps: DepsMut, env: &Env, ctx: ErisConversion, current_balance: Uint128) -> StdResult<Response> {
+    let minted = ctx.minted.ok_or_else(|| StdError::generic_err("Missing minted amount."))?;
+    let fee = Uint128::new(minted.u128()/10);
+    let net = minted.checked_sub(fee)?;
+    if amp_balance(deps.as_ref(), &env.contract.address)? != ctx.token_before.checked_add(net)?
+        || amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(PROTOCOL_FEE_RECIPIENT))? != ctx.fee_before.checked_add(fee)?
+        || current_balance != ctx.native_before.checked_sub(ctx.reward_uluna)?
+        || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
+        return Err(StdError::generic_err("Final reward transfer reconciliation failed."));
+    }
+    let updated = ACCOUNTED_AMP.load(deps.storage)?.checked_add(net)?;
+    ACCOUNTED_AMP.save(deps.storage, &updated)?;
+    REWARD_POOL.save(deps.storage, &Uint128::zero())?;
+    ERIS_CONVERSION.remove(deps.storage);
+    Ok(Response::new().add_attribute("action", "reward_conversion_complete")
+        .add_attribute("spent_uluna", ctx.reward_uluna.to_string())
+        .add_attribute("jackpot_added_amp", net.to_string())
+        .add_attribute("protocol_fee_amp", fee.to_string()))
+}
+
 /// Every staking mutation must pass through one of these two reply stages.
 /// No deposit, unbonded principal, or unsolicited Bank transfer is ever
 /// recorded as a prize merely because it sits in the contract balance.
-#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
+#[entry_point]
 pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
     ensure_development_chain(&env)?;
     let config = CONFIG.load(deps.storage)?;
@@ -1532,38 +1549,17 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
             if minted.is_zero() { return Err(StdError::generic_err("Eris minted zero ampLUNA.")); }
             ctx.minted = Some(minted);
             ERIS_CONVERSION.save(deps.storage, &ctx)?;
-            // All newly minted ampLUNA enters the vault. Its fixed fee hook
-            // sends 10% to the protocol wallet; the remainder stays in jackpot.
+            let fee = Uint128::new(minted.u128() / 10);
+            if fee.is_zero() {
+                return finish_conversion(deps, &env, ctx, current_balance);
+            }
             Ok(Response::new().add_attribute("minted_amp", minted.to_string())
-                .add_submessage(SubMsg::reply_on_success(WasmMsg::Execute {
-                    contract_addr: ERIS_MAINNET_TOKEN.into(),
-                    msg: to_json_binary(&AmpExecute::Send {
-                        contract: ctx.vault.to_string(), amount: minted, msg: Binary::default(),
-                    })?,
-                    funds: vec![],
-                }, REPLY_ERIS_FORWARD_ID)))
+                .add_submessage(SubMsg::reply_on_success(amp_transfer(PROTOCOL_FEE_RECIPIENT.into(), fee)?, REPLY_ERIS_FORWARD_ID)))
         }
         REPLY_ERIS_FORWARD_ID => {
             ensure_eris_chain(&env)?;
             let ctx = ERIS_CONVERSION.load(deps.storage)?;
-            let minted = ctx.minted.ok_or_else(|| StdError::generic_err("Missing minted amount."))?;
-            let fee = Uint128::new(minted.u128() / 10);
-            let net = minted.checked_sub(fee).map_err(|_| StdError::generic_err("Fee underflow."))?;
-            let expected_vault = ctx.vault_before.checked_add(net).map_err(|_| StdError::generic_err("Vault overflow."))?;
-            let expected_fee = ctx.fee_before.checked_add(fee).map_err(|_| StdError::generic_err("Fee balance overflow."))?;
-            if amp_balance(deps.as_ref(), &env.contract.address)? != ctx.token_before
-                || amp_balance(deps.as_ref(), &ctx.vault)? != expected_vault
-                || amp_balance(deps.as_ref(), &ctx.fee_recipient)? != expected_fee
-                || current_balance != ctx.native_before.checked_sub(ctx.reward_uluna).map_err(|_| StdError::generic_err("Debit underflow."))?
-                || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
-                return Err(StdError::generic_err("Final reward transfer reconciliation failed."));
-            }
-            REWARD_POOL.save(deps.storage, &Uint128::zero())?;
-            ERIS_CONVERSION.remove(deps.storage);
-            Ok(Response::new().add_attribute("action", "reward_conversion_complete")
-                .add_attribute("spent_uluna", ctx.reward_uluna.to_string())
-                .add_attribute("jackpot_added_amp", net.to_string())
-                .add_attribute("protocol_fee_amp", fee.to_string()))
+            finish_conversion(deps, &env, ctx, current_balance)
         }
         _ => Err(StdError::generic_err("Unknown reply ID.")),
     }
@@ -1653,7 +1649,7 @@ fn execute_update_config(
 }
 
 /// 8. MIGRATE: Mevcut sozlesme adresini ve tum NFT/LUNA verilerini koruyarak kodu gunceller
-#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
+#[entry_point]
 pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> {
     ensure_development_chain(&env)?;
     if STORAGE_LAYOUT.may_load(deps.storage)? != Some(LAYOUT_VERSION) {
@@ -1689,7 +1685,7 @@ pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> StdResult<Response> 
     Ok(Response::new().add_attribute("action", "compatible_migration").add_attribute("version", CONTRACT_VERSION))
 }
 
-#[cfg_attr(not(feature = "jackpot-vault"), entry_point)]
+#[entry_point]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     let nft = nft_contract();
     match msg {
@@ -1716,7 +1712,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::Minter {} => nft.query(deps, env, Cw721BaseQueryMsg::Minter {}),
 
         QueryMsg::GetConfig {} => to_json_binary(&CONFIG.load(deps.storage)?),
-        QueryMsg::GetJackpotVault {} => to_json_binary(&JACKPOT_VAULT.may_load(deps.storage)?),
+        QueryMsg::JackpotBalance {} => to_json_binary(&jackpot_balance(deps, &env)?),
         QueryMsg::GetRewardReserve {} => to_json_binary(&REWARD_POOL.may_load(deps.storage)?.unwrap_or_default()),
         QueryMsg::GetPassMetadata { token_id } => to_json_binary(&PassMetadataResponse {
             token_id,
@@ -2472,231 +2468,6 @@ mod hunter_653_regression_tests {
         let mut env = cosmwasm_std::testing::mock_env();
         env.block.chain_id = "phoenix-1".to_string();
         assert!(ensure_development_chain(&env).is_err());
-    }
-}
-
-#[cfg(test)]
-mod vault_binding_tests {
-    use super::*;
-    use cosmwasm_std::{ContractResult, SystemResult, WasmQuery, from_json};
-    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
-    #[test]
-    fn only_admin_can_bind_matching_vault_once() {
-        let mut deps = mock_dependencies();
-        let mut env = mock_env();
-        env.block.chain_id = "hunter-pass-local".into();
-        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
-            admin: None, validator: "validator".into(), denom: None,
-            nft_name: None, nft_symbol: None, base_token_uri: None,
-            entry_deposit_uluna: None, exit_return_uluna: None,
-            extra_stake_secs: None, unbonding_secs: None,
-        }).unwrap();
-        let principal = env.contract.address.clone();
-        deps.querier.update_wasm(move |q| match q {
-            WasmQuery::Smart { contract_addr, .. } => {
-                let cfg = VaultConfigResponse {
-                    principal_contract: if matches!(contract_addr.as_str(), "correctvault" | "wrongfee" | "wrongrecipient") { principal.clone() }
-                        else { cosmwasm_std::Addr::unchecked("anotherprincipal") },
-                    amp_luna_token: cosmwasm_std::Addr::unchecked("amplunatest"),
-                    protocol_fee_recipient: cosmwasm_std::Addr::unchecked(if contract_addr == "wrongrecipient" { "anotherwallet" } else { "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y" }),
-                    protocol_fee_bps: if contract_addr == "wrongfee" { 2000 } else { 1000 },
-                };
-                SystemResult::Ok(ContractResult::Ok(to_json_binary(&cfg).unwrap()))
-            }
-            _ => panic!("Unexpected query"),
-        });
-        let bind = |vault: &str| ExecuteMsg::BindJackpotVault { vault: vault.into() };
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), bind("correctvault")).is_err());
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("wrongvault")).is_err());
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("wrongfee")).is_err());
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("wrongrecipient")).is_err());
-        execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("correctvault")).unwrap();
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), bind("correctvault")).is_err());
-        let result: Option<cosmwasm_std::Addr> = from_json(query(deps.as_ref(), env, QueryMsg::GetJackpotVault {}).unwrap()).unwrap();
-        assert_eq!(result.unwrap().as_str(), "correctvault");
-    }
-}
-
-#[cfg(test)]
-mod eris_adapter_tests {
-    use super::*;
-    use cosmwasm_std::{coins, from_json, ContractResult, SubMsgResponse, SubMsgResult, SystemResult, WasmQuery};
-    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
-    use std::sync::{Arc, Mutex};
-
-    const FEE: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
-    fn ok_reply(id: u64) -> Reply {
-        Reply { id, result: SubMsgResult::Ok(SubMsgResponse { events: vec![], data: None }) }
-    }
-
-    #[test]
-    fn eris_reward_conversion_preserves_principal_and_verifies_fee_and_jackpot() {
-        let mut deps = mock_dependencies();
-        let mut env = mock_env();
-        env.block.chain_id = "hunter-pass-local".into();
-        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
-            admin: None, validator: "validator".into(), denom: None, nft_name: None,
-            nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
-            exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
-        }).unwrap();
-        let principal = env.contract.address.clone();
-        let balances = Arc::new(Mutex::new([17u128, 200, 10]));
-        let read_balances = balances.clone();
-        let principal_for_query = principal.clone();
-        deps.querier.update_wasm(move |q| {
-            let bytes = match q {
-                WasmQuery::Smart { contract_addr, .. } if contract_addr == "jackpotvault" =>
-                    to_json_binary(&VaultConfigResponse {
-                        principal_contract: principal_for_query.clone(),
-                        amp_luna_token: cosmwasm_std::Addr::unchecked(ERIS_MAINNET_TOKEN),
-                        protocol_fee_recipient: cosmwasm_std::Addr::unchecked(FEE),
-                        protocol_fee_bps: 1000,
-                    }).unwrap(),
-                WasmQuery::Smart { contract_addr, .. } if contract_addr == ERIS_MAINNET_HUB =>
-                    to_json_binary(&ErisConfigResponse { stake_token: ERIS_MAINNET_TOKEN.into() }).unwrap(),
-                WasmQuery::Smart { contract_addr, msg } if contract_addr == ERIS_MAINNET_TOKEN =>
-                    match from_json::<AmpQuery>(msg).unwrap() {
-                        AmpQuery::Minter {} => to_json_binary(&Some(AmpMinter { minter: ERIS_MAINNET_HUB.into() })).unwrap(),
-                        AmpQuery::Balance { address } => {
-                            let b = read_balances.lock().unwrap();
-                            let amount = if address == principal_for_query.as_str() { b[0] }
-                                else if address == "jackpotvault" { b[1] }
-                                else if address == FEE { b[2] }
-                                else { panic!("Unexpected ampLUNA balance address") };
-                            to_json_binary(&AmpBalance { balance: Uint128::new(amount) }).unwrap()
-                        }
-                    },
-                _ => panic!("Unexpected wasm query"),
-            };
-            SystemResult::Ok(ContractResult::Ok(bytes))
-        });
-        let keeper = mock_info("keeper", &[]);
-        execute(deps.as_mut(), env.clone(), mock_info("admin", &[]), ExecuteMsg::BindJackpotVault { vault: "jackpotvault".into() }).unwrap();
-        REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(1000)).unwrap();
-        MATURED_PRINCIPAL.save(deps.as_mut().storage, &Uint128::new(900)).unwrap();
-        deps.querier.update_balance(principal.to_string(), coins(1899, "uluna"));
-        assert!(execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ConvertRewards {}).is_err());
-        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
-        deps.querier.update_balance(principal.to_string(), coins(1900, "uluna"));
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("keeper", &coins(1, "uluna")), ExecuteMsg::ConvertRewards {}).is_err());
-        let mut mainnet = env.clone();
-        mainnet.block.chain_id = "phoenix-1".into();
-        assert!(execute(deps.as_mut(), mainnet, keeper.clone(), ExecuteMsg::ConvertRewards {}).is_err());
-        let bond = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ConvertRewards {}).unwrap();
-        assert_eq!(bond.messages.len(), 1);
-        assert_eq!(bond.messages[0].id, REPLY_ERIS_BOND_ID);
-        match &bond.messages[0].msg {
-            CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, msg, funds }) => {
-                assert_eq!(contract_addr, ERIS_MAINNET_HUB);
-                assert_eq!(funds, &coins(1000, "uluna"));
-                assert_eq!(msg, &to_json_binary(&ErisExecute::Bond { receiver: Some(principal.to_string()) }).unwrap());
-            }
-            _ => panic!("Expected Eris Bond"),
-        }
-        assert!(execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ConvertRewards {}).is_err());
-        // Mock the chain's post-Bond balance; old ampLUNA is not forwarded.
-        deps.querier.update_balance(principal.to_string(), coins(900, "uluna"));
-        assert!(reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_BOND_ID)).is_err());
-        balances.lock().unwrap()[0] = 817;
-        let send = reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_BOND_ID)).unwrap();
-        match &send.messages[0].msg {
-            CosmosMsg::Wasm(WasmMsg::Execute { contract_addr, msg, funds }) => {
-                assert_eq!(contract_addr, ERIS_MAINNET_TOKEN);
-                assert!(funds.is_empty());
-                assert_eq!(msg, &to_json_binary(&AmpExecute::Send {
-                    contract: "jackpotvault".into(), amount: Uint128::new(800), msg: Binary::default()
-                }).unwrap());
-            }
-            _ => panic!("Expected CW20 Send"),
-        }
-        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
-        // Failure of final balance reconciliation must reject settlement.
-        *balances.lock().unwrap() = [17, 1000, 10];
-        assert!(reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_FORWARD_ID)).is_err());
-        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::new(1000));
-        *balances.lock().unwrap() = [17, 920, 90];
-        reply(deps.as_mut(), env.clone(), ok_reply(REPLY_ERIS_FORWARD_ID)).unwrap();
-        assert_eq!(REWARD_POOL.load(deps.as_ref().storage).unwrap(), Uint128::zero());
-        assert_eq!(MATURED_PRINCIPAL.load(deps.as_ref().storage).unwrap(), Uint128::new(900));
-        assert!(ERIS_CONVERSION.may_load(deps.as_ref().storage).unwrap().is_none());
-        assert!(execute(deps.as_mut(), env, keeper, ExecuteMsg::ConvertRewards {}).unwrap().messages.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod automatic_number_payout_tests {
-    use super::*;
-    use cosmwasm_std::{coins, from_json, Timestamp};
-    use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
-
-    #[test]
-    fn verified_proof_selects_only_matching_active_nfts_in_bounded_batches() {
-        let mut deps = mock_dependencies();
-        let mut env = mock_env();
-        env.block.chain_id = "hunter-pass-local".into();
-        env.block.time = Timestamp::from_seconds(1798999200 - 7201);
-        instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
-            admin: None, validator: "validator".into(), denom: None,
-            nft_name: None, nft_symbol: None, base_token_uri: None,
-            entry_deposit_uluna: None, exit_return_uluna: None,
-            extra_stake_secs: None, unbonding_secs: None,
-        }).unwrap();
-        let sig = Binary::from(hex::decode("b75c69d0b72a5d906e854e808ba7e2accb1542ac355ae486d591aa9d43765482e26cd02df835d3546d23c4b13e0dfc92").unwrap());
-        let numbers = sample_six(verify_quicknet(123, &sig).unwrap()).unwrap();
-        assert!(verify_quicknet(124, &sig).is_err());
-        assert!(verify_quicknet(123, &Binary::from(vec![0u8; 48])).is_err());
-        for i in 1..=27 {
-            let owner = if i % 2 == 0 { "alice" } else { "bobby" };
-            execute(deps.as_mut(), env.clone(), mock_info(owner, &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-                ExecuteMsg::MintPass { numbers }).unwrap();
-        }
-        let different = if numbers == [1,2,3,4,5,6] { [1,2,3,4,5,7] } else { [1,2,3,4,5,6] };
-        execute(deps.as_mut(), env.clone(), mock_info("nonwinner", &coins(DEFAULT_ENTRY_DEPOSIT_ULUNA, "uluna")),
-            ExecuteMsg::MintPass { numbers: different }).unwrap();
-        execute(deps.as_mut(), env.clone(), mock_info("bobby", &[]), ExecuteMsg::BurnPass { token_id: 1 }).unwrap();
-        // Historical genuine round vector, injected as a fixture rather than
-        // claiming it is the round of the 2027 weekly schedule.
-        JACKPOT_VAULT.save(deps.as_mut().storage, &cosmwasm_std::Addr::unchecked("jackpotvault")).unwrap();
-        DRAW_POT.save(deps.as_mut().storage, &Uint128::new(2601)).unwrap();
-        PENDING_DRAW.save(deps.as_mut().storage, &PendingDraw {
-            week: 1, target_round: 123, started_at: env.block.time.seconds(),
-            balance_before_withdraw_uluna: Uint128::zero(),
-            withdrawn_staking_rewards_uluna: None, prize_uluna: None,
-        }).unwrap();
-        let keeper = mock_info("keeper", &[]);
-        let resolve = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ResolveDraw { signature: sig.clone() }).unwrap();
-        assert_eq!(resolve.messages.len(), 1);
-        assert_eq!(PAYOUT.load(deps.as_ref().storage).unwrap().winner_count, 26);
-        assert!(execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ResolveDraw { signature: sig }).is_err());
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &[]),
-            ExecuteMsg::TransferNft { recipient: "otherwallet".into(), token_id: "2".into() }).is_err());
-        let first = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ProcessPayouts {}).unwrap();
-        match &first.messages[0].msg {
-            CosmosMsg::Wasm(WasmMsg::Execute { msg, contract_addr, .. }) => {
-                assert_eq!(contract_addr, "jackpotvault");
-                match from_json::<VaultExecute>(msg).unwrap() {
-                    VaultExecute::PayBatch { week, winners } => {
-                        assert_eq!(week, 1);
-                        assert_eq!(winners.len(), 25);
-                        assert_eq!(winners[0].token_id, 2);
-                        assert_eq!(winners[0].recipient, "alice");
-                        assert_eq!(winners[24].token_id, 26);
-                    }
-                    _ => panic!("Expected payment batch"),
-                }
-            }
-            _ => panic!("Expected vault execution"),
-        }
-        assert_eq!(PAYOUT.load(deps.as_ref().storage).unwrap().processed, 25);
-        let second = execute(deps.as_mut(), env.clone(), keeper.clone(), ExecuteMsg::ProcessPayouts {}).unwrap();
-        assert_eq!(second.messages.len(), 1);
-        let history = NUMBER_DRAWS.load(deps.as_ref().storage, 1).unwrap();
-        assert_eq!(history.processed, 26);
-        assert_eq!(history.share_amp, Uint128::new(100));
-        assert_eq!(history.paid_amp, Uint128::new(2600));
-        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().active_nft_count, 27);
-        assert!(PENDING_DRAW.may_load(deps.as_ref().storage).unwrap().is_none());
-        assert!(execute(deps.as_mut(), env, keeper, ExecuteMsg::ProcessPayouts {}).is_err());
     }
 }
 
