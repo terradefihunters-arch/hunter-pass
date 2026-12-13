@@ -77,28 +77,36 @@ function makeReader(config,fetcher){
     uint(cfg.total_staked_uluna);smallUint(status.next_draw_at);
     return {cfg,counts,status,vault,history,payout,blockTime};
   }
+  async function exitPage(owner,cursor=null){
+    assert(terraAddress(owner),"Invalid wallet address");
+    const page=await smart(config.principal,{get_user_redemptions_page:{owner,start_after:cursor,limit:20}});
+    assert(Array.isArray(page?.redemptions)&&page.redemptions.length<=20,"Invalid redemption page");
+    for(const e of page.redemptions){assert(e.entry?.owner===owner&&!e.entry.claimed,"Invalid redemption owner");uint(e.entry.amount_uluna);smallUint(e.entry.token_id);smallUint(e.seconds_remaining)}
+    const next=page.next_cursor===null?null:smallUint(page.next_cursor);
+    if(next!==null)assert(page.redemptions.length===20&&next===smallUint(page.redemptions[19].entry.token_id)&&(cursor===null||next>cursor),"Invalid redemption cursor");
+    return {exits:page.redemptions,next};
+  }
   async function walletData(owner,startAfter){
     assert(terraAddress(owner),"Invalid wallet address");await verify();
     const [tokens,exits,amp]=await Promise.all([
       smart(config.principal,{tokens:{owner,start_after:startAfter||null,limit:20}}),
-      smart(config.principal,{get_user_redemptions:{owner}}),
+      exitPage(owner),
       smart(config.ampToken,{balance:{address:owner}})
     ]);
-    assert(Array.isArray(tokens?.tokens)&&tokens.tokens.length<=20&&Array.isArray(exits?.redemptions),"Invalid wallet response");
+    assert(Array.isArray(tokens?.tokens)&&tokens.tokens.length<=20&&Array.isArray(exits?.exits),"Invalid wallet response");
     const passes=await Promise.all(tokens.tokens.map(async id=>{
       assert(typeof id==="string"&&/^\d{1,16}$/.test(id)&&smallUint(id)>0,"Invalid NFT id");
       const [meta,current]=await Promise.all([smart(config.principal,{get_pass_metadata:{token_id:smallUint(id)}}),smart(config.principal,{owner_of:{token_id:id,include_expired:false}})]);
       assert(meta?.active===true&&String(meta.token_id)===id&&current?.owner===owner,"NFT ownership changed; refresh");
       return {id,numbers:numbers(meta.metadata.numbers)};
     }));
-    for(const e of exits.redemptions){assert(e.entry?.owner===owner&&!e.entry.claimed,"Invalid redemption owner");uint(e.entry.amount_uluna);smallUint(e.entry.token_id);smallUint(e.seconds_remaining)}
-    uint(amp.balance);return {passes,exits:exits.redemptions,amp:amp.balance,next:tokens.tokens.length===20?tokens.tokens[19]:null};
+    uint(amp.balance);return {passes,exits:exits.exits,nextExit:exits.next,amp:amp.balance,next:tokens.tokens.length===20?tokens.tokens[19]:null};
   }
-  return {configured,publicData,walletData};
+  return {configured,publicData,walletData,async redemptionData(owner,cursor){await verify();return exitPage(owner,cursor)}};
 }
 function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   const $=id=>doc.getElementById(id),set=(id,value)=>{$(id).textContent=String(value)};
-  let owner=null,generation=0,loading=false,privateGeneration=0,clock=null,privateNext=null,privateBusy=false;
+  let owner=null,generation=0,loading=false,privateGeneration=0,clock=null,privateNext=null,exitNext=null,privateBusy=false;
   function node(tag,value,cls){const el=doc.createElement(tag);if(value!==undefined)el.textContent=String(value);if(cls)el.className=cls;return el}
   function balls(parent,nums){parent.replaceChildren();for(const n of nums)parent.append(node("span",n,"ball"+(n==="–"?" empty":"")))}
   function blankPublic(message){
@@ -127,7 +135,20 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     if(!rows.length){const tr=node("tr"),td=node("td","No settled draws","muted");td.colSpan=6;tr.append(td);rows.push(tr)}
     $("history").replaceChildren(...rows);set("chain-status","Phoenix-1 · On-chain read-only · "+new Date(d.blockTime).toISOString().slice(11,19)+" UTC");
   }
-  function clearPrivate(message){privateNext=null;$("more-passes").hidden=true;set("amp-wallet","—");$("passes").replaceChildren();$("exits").replaceChildren();set("nft-status",message)}
+  function clearPrivate(message){privateNext=null;exitNext=null;$("more-exits").hidden=true;$("more-passes").hidden=true;set("amp-wallet","—");$("passes").replaceChildren();$("exits").replaceChildren();set("nft-status",message)}
+  function renderExits(exits,append){
+    if(!append)$("exits").replaceChildren();
+    for(const r of exits){const div=node("div",undefined,"pass"),btn=node("button","Claim");btn.disabled=true;div.append(node("span","Pass #"+r.entry.token_id+" · "+units(r.entry.amount_uluna)+" LUNA · "+(r.is_matured?"Matured":String(r.stage||"Pending"))),btn);$("exits").append(div)}
+    if(!append&&!exits.length)$("exits").append(node("p","No pending redemptions","muted"));
+  }
+  async function moreExits(){
+    if(privateBusy||exitNext===null||!owner)return;
+    const account=owner,id=++privateGeneration;privateBusy=true;$("more-exits").disabled=true;
+    try{const data=await reader.redemptionData(account,exitNext);if(id!==privateGeneration||owner!==account)return;
+      renderExits(data.exits,true);exitNext=data.next;$("more-exits").hidden=exitNext===null;
+    }catch(e){if(id===privateGeneration)set("nft-status","Redemption page unavailable; refresh to retry.")}
+    finally{if(id===privateGeneration){privateBusy=false;$("more-exits").disabled=false}}
+  }
   async function refreshPrivate(append=false){
     const id=++privateGeneration,account=owner;
     if(!account){clearPrivate("Connect wallet to read your NFTs and redemptions.");return}
@@ -140,9 +161,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
       if(!append)$("passes").replaceChildren();
       for(const pass of data.passes){const div=node("div",undefined,"pass"),label=node("strong","Pass #"+pass.id),nums=node("div",undefined,"balls");balls(nums,pass.numbers);const btn=node("button","Burn");btn.disabled=true;div.append(label,nums,btn);$("passes").append(div)}
       set("amp-wallet",units(data.amp)+" ampLUNA");set("nft-status",data.passes.length||append?"Read-only NFT data":"No active NFTs");
-      $("exits").replaceChildren();
-      for(const r of data.exits){const div=node("div",undefined,"pass"),btn=node("button","Claim");btn.disabled=true;div.append(node("span","Pass #"+r.entry.token_id+" · "+units(r.entry.amount_uluna)+" LUNA · "+(r.is_matured?"Matured":String(r.stage||"Pending"))),btn);$("exits").append(div)}
-      if(!data.exits.length)$("exits").append(node("p","No pending redemptions","muted"));
+      if(!append){renderExits(data.exits,false);exitNext=data.nextExit;$("more-exits").hidden=exitNext===null;}
       privateNext=data.next;$("more-passes").hidden=!privateNext;
     }catch(e){if(id===privateGeneration)clearPrivate("Wallet contract data unavailable. Refresh to retry.")}
     finally{if(id===privateGeneration){privateBusy=false;$("more-passes").disabled=false}}
@@ -155,6 +174,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   }
   $("chain-refresh").onclick=()=>{refresh();if(!privateBusy)refreshPrivate()};
   $("more-passes").onclick=()=>{if(privateNext&&!privateBusy)refreshPrivate(true)};
+  $("more-exits").onclick=moreExits;
   blankPublic("Phoenix-1 · Awaiting verified contract addresses");refresh();
   win.setInterval(refresh,30000);win.setInterval(tick,1000);
   return {setOwner(address){owner=address||null;privateBusy=false;refreshPrivate()},refresh};
