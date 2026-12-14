@@ -92,14 +92,14 @@ function mount(){
         const secret=await secretFor($("entropy-number").value.trim(),unhex(salt));
         $("entropy-salt").value=salt;localStorage.setItem(backupKey,salt);
         msg={commit_entropy:{commitment:b64(await commitment(cfg,s.week,account,secret))}};
-        label="Commit hidden number. Save your number AND backup salt. Neither can be recovered from the blockchain.";
+        label="Commit your number. Keep it and the backup salt private.";
       }else if(action==="reveal"){
         assert(!s.pending&&d.now>=Number(s.commit_end)&&d.now<Number(s.reveal_end),"Reveal window closed");
         const salt=$("entropy-salt").value.trim()||localStorage.getItem(backupKey)||"";
-        const secret=await secretFor($("entropy-number").value.trim(),unhex(salt));
+        const secret=await secretFor($("entropy-repeat").value.trim(),unhex(salt));
         const prior=await client.queryContractSmart(cfg.principal,{get_contribution:{address:account}});
         assert(prior&&String(prior.week)===String(s.week)&&!prior.revealed&&prior.commitment===b64(await commitment(cfg,s.week,account,secret)),"Number or backup salt does not match your commitment");
-        msg={reveal_entropy:{secret:b64(secret)}};label="Reveal the contribution. It becomes public on-chain.";
+        msg={reveal_entropy:{secret:b64(secret)}};label="Reveal your contribution.";
       }else if(action==="start"){
         assert(d.payout||d.challenge||(!s.pending&&d.now>=Number(s.reveal_end)),"Draw not ready");
         assert(root.confirm("Complete this weekly draw? Calculation can take hours; network fees and wallet approvals are required."),"Cancelled");
@@ -141,13 +141,18 @@ function mount(){
       status("Review and approve in Keplr.");submitted=true;
       const tx=await send(msg);
       assert(/^[a-fA-F0-9]{64}$/.test(tx.transactionHash||""),"Transaction hash unavailable");
-      if(action==="commit"||action==="reveal")$("entropy-number").value="";status("Confirmed: "+tx.transactionHash);
+      if(action==="reveal"){$("entropy-number").value="";$("entropy-repeat").value="";$("entropy-salt").value="";localStorage.removeItem(backupKey);}status("Confirmed: "+tx.transactionHash);
       render(await query(client));$("chain-refresh").click();
     }catch(e){status((submitted?"Check chain before retrying: ":"Not submitted: ")+String(e?.message||e).slice(0,300))}
     finally{if(client)client.disconnect();busy=false;update()}
   }
-  $("entropy-generate").onclick=()=>{$("entropy-number").value=BigInt("0x"+hex(crypto.getRandomValues(new Uint8Array(32)))).toString();if(!$("entropy-salt").value)$("entropy-salt").value=hex(crypto.getRandomValues(new Uint8Array(64)));status("Save your number and backup salt privately before committing.");};
-  $("entropy-show").onclick=()=>{$("entropy-number").type=$("entropy-number").type==="password"?"text":"password"};
+  $("entropy-generate").onclick=()=>{$("entropy-number").value=BigInt("0x"+hex(crypto.getRandomValues(new Uint8Array(32)))).toString();if(!$("entropy-salt").value)$("entropy-salt").value=hex(crypto.getRandomValues(new Uint8Array(64)));status("Random number ready. Copy and save privately.");};
+  $("entropy-show").onclick=()=>{const show=$("entropy-number").type==="password";$("entropy-number").type=show?"text":"password";$("entropy-repeat").type=show?"text":"password";$("entropy-show").textContent=show?"Hide":"Show"};
+  async function copyPrivate(id){try{const value=$(id).value.trim();assert(value,"Nothing to copy.");await navigator.clipboard.writeText(value);status("Copied. Keep private until reveal.");}catch(e){status("Copy unavailable. Select and copy manually.");}}
+  $("entropy-copy").onclick=()=>copyPrivate("entropy-number");
+  $("entropy-copy-salt").onclick=()=>copyPrivate("entropy-salt");
+  $("entropy-paste").onclick=async()=>{try{const value=(await navigator.clipboard.readText()).trim();assert(/^\d{1,256}$/.test(value),"Not a valid number");$("entropy-repeat").value=value;status("Number pasted.");}catch(e){$("entropy-repeat").focus();status("Paste your number manually.");}};
+
   $("entropy-refresh").onclick=()=>run("refresh");
   for(const [id,a] of [["entropy-commit","commit"],["entropy-reveal","reveal"],["manual-draw","start"],["proof-submit","proof"],["manual-harvest","harvest"],["manual-convert","convert"],["manual-unstake","unstake"]])$(id).onclick=()=>run(a);
   $("entropy-refresh").disabled=!enabled(cfg);
