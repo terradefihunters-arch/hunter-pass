@@ -149,7 +149,14 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(vault_data(&app).available_amp_luna,pot);
     assert_eq!(balance(&app,&Addr::unchecked(FEE)),fee);
     assert_eq!(balance(&app,&p),pot);
-    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW);b.height+=1;});
+    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS);b.height+=1;});
+    app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::PlanDraw{},&[]).unwrap();
+    let plan:Option<VdfPlan>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfPlan{}).unwrap();
+    let plan=plan.unwrap();
+    assert_eq!(plan.target_height-plan.anchor_height,1200);
+    assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::PlanDraw{},&[]).is_err());
+    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).is_err());
+    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW);b.height=plan.target_height;});
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).unwrap();
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     let challenge:Option<VdfChallenge>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfChallenge{}).unwrap();
