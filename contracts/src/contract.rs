@@ -379,6 +379,7 @@ pub enum QueryMsg {
     GetRecentDraws { limit: Option<u32> },
     GetPayoutStatus {},
     GetRecentNumberDraws { limit: Option<u32> },
+    GetWinnerReceipts { week: u64, start_after: Option<u64>, limit: Option<u32> },
     GetDrawStatus {},
     GetVdfChallenge {},
     GetRandomnessStatus {},
@@ -419,6 +420,25 @@ const DRAW_POT: Item<Uint128> = Item::new("draw_pot_amp");
 const PAYOUT: Item<NumberDraw> = Item::new("number_draw_payout");
 const NUMBER_DRAWS: Map<u64, NumberDraw> = Map::new("number_draw_history");
 const PAYOUT_BATCH_SIZE: usize = 25;
+/// Historical payout ownership is captured at settlement, not NFT query time.
+/// CosmWasm does not expose a transaction hash; height and transaction index
+/// identify the transaction, and a dedicated event allows indexer lookup.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WinnerReceipt {
+    pub week: u64,
+    pub token_id: u64,
+    pub recipient: String,
+    pub amount_amp: Uint128,
+    pub height: u64,
+    pub tx_index: Option<u32>,
+}
+const WINNER_RECEIPTS: Map<(u64,u64), WinnerReceipt> = Map::new("winner_receipts_v1");
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct WinnerReceiptPage {
+    pub receipts: Vec<WinnerReceipt>,
+    pub next_cursor: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NumberDraw {
     pub week: u64,
@@ -1480,7 +1500,15 @@ fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
         if token.owner != env.contract.address {
             accounted = accounted.checked_sub(draw.share_amp)?;
             draw.paid_amp = draw.paid_amp.checked_add(draw.share_amp)?;
-            response = response.add_message(amp_transfer(token.owner.to_string(), draw.share_amp)?);
+            let receipt = WinnerReceipt {week:draw.week,token_id:id,recipient:token.owner.to_string(),amount_amp:draw.share_amp,height:env.block.height,tx_index:env.transaction.as_ref().map(|t|t.index)};
+            WINNER_RECEIPTS.save(deps.storage,(draw.week,id),&receipt)?;
+            response = response.add_message(amp_transfer(receipt.recipient.clone(), receipt.amount_amp)?)
+                .add_event(cosmwasm_std::Event::new("hunter_payout")
+                    .add_attribute("week",receipt.week.to_string())
+                    .add_attribute("token_id",id.to_string())
+                    .add_attribute("recipient",receipt.recipient)
+                    .add_attribute("amount_amp",receipt.amount_amp.to_string()));
+
         }
         draw.last_token_id = Some(id);
         draw.processed = draw.processed.checked_add(1)
@@ -1821,6 +1849,15 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
                 .map(|r| r.map(|(_, draw)| draw)).collect::<StdResult<Vec<_>>>()?;
             to_json_binary(&draws)
         }
+        QueryMsg::GetWinnerReceipts { week, start_after, limit } => {
+            let cap=limit.unwrap_or(10).clamp(1,25) as usize;
+            let mut receipts=WINNER_RECEIPTS.prefix(week).range(deps.storage,start_after.map(cw_storage_plus::Bound::exclusive),None,Order::Ascending)
+                .take(cap+1).map(|r|r.map(|(_,v)|v)).collect::<StdResult<Vec<_>>>()?;
+            let has_more=receipts.len()>cap;
+            if has_more { receipts.pop(); }
+            let next_cursor=if has_more {receipts.last().map(|v|v.token_id)} else {None};
+            to_json_binary(&WinnerReceiptPage{receipts,next_cursor})
+        },
         QueryMsg::GetRecentDraws { limit } => {
             let max = limit.unwrap_or(10).min(50) as usize;
             let draws: Vec<DrawRecord> = DRAWS
