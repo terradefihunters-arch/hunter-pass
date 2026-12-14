@@ -76,6 +76,41 @@ function makeReader(config,fetcher){
     uint(cfg.total_staked_uluna);smallUint(status.next_draw_at);
     return {cfg,counts,status,vault,history,payout,blockTime};
   }
+  async function winnerPage(week,cursor=null){
+    const page=await smart(config.principal,{get_winner_receipts:{week:smallUint(week),start_after:cursor,limit:10}});
+    assert(Array.isArray(page?.receipts)&&page.receipts.length<=10,"Invalid winner receipt page");
+    for(const w of page.receipts){
+      assert(smallUint(w.week)===week&&smallUint(w.token_id)>0&&terraAddress(w.recipient)&&uint(w.amount_amp)>0n&&smallUint(w.height)>0,"Invalid winner receipt");
+      if(w.tx_index!==null)smallUint(w.tx_index);
+    }
+    assert(page.receipts.every((w,i)=>smallUint(w.token_id)>(i?smallUint(page.receipts[i-1].token_id):cursor||0)),"Invalid receipt ordering");
+    const next=page.next_cursor===null?null:smallUint(page.next_cursor);
+    if(next!==null)assert(page.receipts.length===10&&next===smallUint(page.receipts[9].token_id),"Invalid receipt cursor");
+    return {receipts:page.receipts,next};
+  }
+  async function receiptTx(w){
+    // The immutable receipt's block height and transaction index identify the
+    // signed transaction. Derive its hash from raw bytes and verify the event.
+    if(w.tx_index===null)return null;
+    const height=smallUint(w.height),index=smallUint(w.tx_index);
+    const block=await get("/cosmos/base/tendermint/v1beta1/blocks/"+height);
+    assert((block.block?.header||block.sdk_block?.header)?.chain_id===config.chainId,"Wrong block chain");
+    assert(String((block.block?.header||block.sdk_block?.header)?.height)===String(height),"Wrong block height");
+    const raw=(block.block?.data?.txs||block.sdk_block?.data?.txs||[])[index];
+    assert(typeof raw==="string"&&raw.length<4000000,"Transaction bytes unavailable");
+    const bytes=Uint8Array.from(atob(raw),c=>c.charCodeAt(0));
+    const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),b=>b.toString(16).padStart(2,"0")).join("").toUpperCase();
+    const result=await get("/cosmos/tx/v1beta1/txs/"+hash);
+    const tx=result.tx_response;
+    assert(tx&&Number(tx.code||0)===0&&String(tx.height)===String(height)&&String(tx.txhash).toUpperCase()===hash,"Transaction not verified");
+    const match=(tx.events||[]).some(e=>{
+      if(e.type!=="wasm-hunter_payout")return false;
+      const attrs=Object.fromEntries((e.attributes||[]).map(a=>[a.key,a.value]));
+      return attrs._contract_address===config.principal&&attrs.week===String(w.week)&&attrs.token_id===String(w.token_id)&&attrs.recipient===w.recipient&&attrs.amount_amp===String(w.amount_amp);
+    });
+    assert(match,"Payout event unavailable or mismatched");
+    return {hash,url:config.lcd+"/cosmos/tx/v1beta1/txs/"+hash};
+  }
   async function exitPage(owner,cursor=null){
     assert(terraAddress(owner),"Invalid wallet address");
     const page=await smart(config.principal,{get_user_redemptions_page:{owner,start_after:cursor,limit:20}});
@@ -100,17 +135,20 @@ function makeReader(config,fetcher){
     }));
     return {passes,exits:exits.exits,nextExit:exits.next,next:tokens.tokens.length===20?tokens.tokens[19]:null};
   }
-  return {configured,publicData,walletData,async redemptionData(owner,cursor){await verify();return exitPage(owner,cursor)}};
+  return {configured,publicData,walletData,winnerPage,receiptTx,async redemptionData(owner,cursor){await verify();return exitPage(owner,cursor)}};
 }
 function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   const $=id=>doc.getElementById(id),set=(id,value)=>{$(id).textContent=String(value)};
   let owner=null,generation=0,loading=false,privateGeneration=0,clock=null,privateNext=null,exitNext=null,privateBusy=false;
   function node(tag,value,cls){const el=doc.createElement(tag);if(value!==undefined)el.textContent=String(value);if(cls)el.className=cls;return el}
   function balls(parent,nums){parent.replaceChildren();for(const n of nums)parent.append(node("span",n,"ball"+(n==="–"?" empty":"")))}
+  let winnerWeek=null,winnerCursor=null,winnerGeneration=0,winnerBusy=false;
+  function clearWinners(message){winnerGeneration++;winnerWeek=null;winnerCursor=null;winnerBusy=false;$("winner-receipts").replaceChildren(node("p",message,"muted"));$("more-winners").hidden=true;}
   function blankPublic(message){
+    clearWinners("No verified payout records");
     clock=null;for(const id of ["jackpot","stake","active-nfts","nextdraw","drawweek"])set(id,"—");
     set("outcome","");set("payout-status","");set("chain-status",message);balls($("winning"),Array(6).fill("–"));
-    const row=node("tr"),cell=node("td","No verified results","muted");cell.colSpan=6;row.append(cell);$("history").replaceChildren(row);
+    const row=node("tr"),cell=node("td","No verified results","muted");cell.colSpan=7;row.append(cell);$("history").replaceChildren(row);
   }
   function tick(){
     if(!clock)return;
@@ -120,16 +158,37 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     if(!remaining){set("nextdraw","Draw due");return}
     set("nextdraw",Math.floor(remaining/86400)+"d "+String(Math.floor(remaining%86400/3600)).padStart(2,"0")+"h "+String(Math.floor(remaining%3600/60)).padStart(2,"0")+"m");
   }
+  async function loadWinners(week,append=false){
+    if(winnerBusy&&append)return;
+    const id=++winnerGeneration;winnerBusy=true;
+    const box=$("winner-receipts"),more=$("more-winners");more.disabled=true;
+    if(!append){box.replaceChildren(node("p","Loading payout records…","muted"));winnerCursor=null;winnerWeek=week;set("winner-week","Payouts · Week "+week);}
+    try{
+      const p=await reader.winnerPage(week,append?winnerCursor:null);
+      if(id!==winnerGeneration)return;
+      if(!append)box.replaceChildren();
+      if(!p.receipts.length&&!append)box.append(node("p","No paid NFT receipts","muted"));
+      for(const w of p.receipts){
+        const card=node("div",undefined,"winner-receipt"),head=node("div",undefined,"winner-receipt-head"),tx=node("div","Checking transaction…","muted");
+        head.append(node("strong","NFT #"+w.token_id),node("strong",units(w.amount_amp)+" ampLUNA"));card.append(head,node("div",w.recipient,"receipt-wallet"),tx);box.append(card);
+        // A missing transaction index or pruned LCD never invents a hash.
+        Promise.resolve().then(()=>reader.receiptTx(w)).then(data=>{if(id!==winnerGeneration&&winnerWeek!==week)return;if(!data){tx.textContent="TX unavailable · Block "+w.height;return}const link=node("a","TX "+data.hash.slice(0,12)+"…"+data.hash.slice(-8));link.href=data.url;link.target="_blank";link.rel="noopener noreferrer";link.title=data.hash;tx.replaceChildren(link);}).catch(()=>{tx.textContent="TX unavailable · Block "+w.height;});
+      }
+      winnerCursor=p.next;more.hidden=p.next===null;
+    }catch(e){if(id===winnerGeneration){if(!append)box.replaceChildren(node("p","Payout records unavailable · Refresh to retry","muted"));else box.append(node("p","More records unavailable","muted"));}}
+    finally{if(id===winnerGeneration){winnerBusy=false;more.disabled=false}}
+  }
   function renderPublic(d){
     set("jackpot",units(uint(d.vault.available_amp_luna)+uint(d.vault.reserved_amp_luna)));
     set("stake",units(d.cfg.total_staked_uluna));set("active-nfts",uint(d.counts.active).toLocaleString("en-US"));
 
     clock={blockTime:d.blockTime,observedAt:win.performance.now(),next:smallUint(d.status.next_draw_at),pending:!!d.status.pending_draw};tick();
     const last=d.history[0];balls($("winning"),last?last.numbers:Array(6).fill("–"));
-    set("drawweek",last?"Week "+last.week:"");set("outcome",last?last.winner_count+" matching NFT(s)":"");
+    set("drawweek",last?"Week "+last.week:"");set("outcome",last?(smallUint(last.winner_count)===0?"No winner · Rollover":last.winner_count+" matching NFT(s) · "+units(last.paid_amp)+" ampLUNA paid"):"");
+    if(last&&uint(last.paid_amp)>0n){if(winnerWeek===null)loadWinners(smallUint(last.week));}else{clearWinners(last?"No payout · Jackpot rolls over":"No completed draw");}
     set("payout-status",d.payout?"Payout batches: "+d.payout.processed+" / "+d.payout.winner_count:d.status.pending_draw?"Awaiting commit-reveal VDF proof":"");
-    const rows=d.history.map(draw=>{const tr=node("tr");for(const v of [draw.week,draw.numbers.join(" · "),draw.winner_count,units(draw.share_amp),units(uint(draw.pot_amp)-uint(draw.paid_amp)),draw.target_round])tr.append(node("td",v));return tr});
-    if(!rows.length){const tr=node("tr"),td=node("td","No settled draws","muted");td.colSpan=6;tr.append(td);rows.push(tr)}
+    const rows=d.history.map(draw=>{const tr=node("tr");for(const v of [draw.week,draw.numbers.join(" · "),draw.winner_count,units(draw.share_amp),units(uint(draw.pot_amp)-uint(draw.paid_amp)),draw.target_round])tr.append(node("td",v));const td=node("td"),btn=node("button","Payout details");btn.disabled=uint(draw.paid_amp)===0n;btn.onclick=()=>{loadWinners(smallUint(draw.week));set("winner-week","Payouts · Week "+draw.week);$("winner-receipts").scrollIntoView({behavior:"smooth",block:"center"});};td.append(btn);tr.append(td);return tr});
+    if(!rows.length){const tr=node("tr"),td=node("td","No settled draws","muted");td.colSpan=7;tr.append(td);rows.push(tr)}
     $("history").replaceChildren(...rows);set("chain-status","Phoenix-1 · On-chain read-only · "+new Date(d.blockTime).toISOString().slice(11,19)+" UTC");
   }
   function clearPrivate(message){privateNext=null;exitNext=null;$("more-exits").hidden=true;$("more-passes").hidden=true;$("passes").replaceChildren();$("exits").replaceChildren();set("nft-status",message)}
@@ -169,6 +228,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     catch(e){if(id===generation)blankPublic("Phoenix-1 contract data unavailable · Refresh to retry")}
     finally{loading=false}
   }
+  $("more-winners").onclick=()=>{if(winnerWeek!==null&&winnerCursor!==null)loadWinners(winnerWeek,true)};
   $("chain-refresh").onclick=()=>{refresh();if(!privateBusy)refreshPrivate()};
   $("more-passes").onclick=()=>{if(privateNext&&!privateBusy)refreshPrivate(true)};
   $("more-exits").onclick=moreExits;
