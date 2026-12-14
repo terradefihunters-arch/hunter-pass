@@ -339,7 +339,7 @@ pub struct DrawsResponse {
 
 // Depolama Alanlari
 pub const CONFIG: Item<Config> = Item::new("config");
-// Only instances created with this exact storage layout may use compatible migration.
+// Storage layout marker for auditing; migration is permanently rejected.
 const STORAGE_LAYOUT: Item<u32> = Item::new("principal_storage_layout");
 const LAYOUT_VERSION: u32 = 2;
 const OWNER_EXITS: Map<(&str, u64), ()> = Map::new("owner_unclaimed_exits");
@@ -577,6 +577,7 @@ pub fn instantiate(
     msg: InstantiateMsg,
 ) -> StdResult<Response> {
     ensure_development_chain(&env)?;
+    if env.block.chain_id == "phoenix-1" { require_no_migration_admin(deps.as_ref(), &env)?; }
     if !info.funds.is_empty() || msg.denom.as_deref().unwrap_or("uluna") != "uluna" {
         return Err(StdError::generic_err("Instantiate requires uluna configuration and no funds."));
     }
@@ -2537,7 +2538,25 @@ mod immutable_admin_tests {
         REWARD_POOL.save(deps.as_mut().storage, &Uint128::new(123)).unwrap();
         let before = CONFIG.load(deps.as_ref().storage).unwrap();
         // Former privileged config changes are no longer even valid messages.
-        assert!(from_json::<ExecuteMsg>(br#"{"update_config":{"admin":"attacker"}}"#).is_err());
+        for forbidden in [
+            r#"{"update_config":{"admin":"attacker"}}"#,
+            r#"{"withdraw_jackpot":{"recipient":"admin","amount":"1"}}"#,
+            r#"{"withdraw_principal":{"recipient":"admin","amount":"1"}}"#,
+            r#"{"set_winner":{"token_id":3}}"#,
+            r#"{"set_vdf_seed":{"seed":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}"#,
+            r#"{"update_fee":{"bps":9999}}"#,
+            r#"{"update_price":{"amount":"1"}}"#,
+            r#"{"pause":{}}"#,
+            r#"{"transfer_ownership":{"new_owner":"attacker"}}"#,
+            r#"{"execute":{"msgs":[]}}"#,
+        ] {
+            assert!(from_json::<ExecuteMsg>(forbidden.as_bytes()).is_err(), "Forbidden admin message decoded: {}", forbidden);
+        }
+        assert!(execute(deps.as_mut(),env.clone(),mock_info("admin",&[]),
+            ExecuteMsg::BurnPass {token_id:3}).is_err());
+        assert!(execute(deps.as_mut(),env.clone(),mock_info("admin",&[]),
+            ExecuteMsg::TransferNft {recipient:"admin".into(),token_id:"3".into()}).is_err());
+        assert_eq!(nft_contract().tokens.load(deps.as_ref().storage,"3").unwrap().owner.as_str(),"alice");
         let msg = MigrateMsg {new_entry_deposit_uluna:None,new_exit_return_uluna:None,
             new_extra_stake_secs:None,new_unbonding_secs:None,new_validator:None,new_next_draw_at:None};
         assert!(migrate(deps.as_mut(),env.clone(),msg.clone()).is_err());
