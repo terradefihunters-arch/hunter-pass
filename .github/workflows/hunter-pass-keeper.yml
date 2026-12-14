@@ -2,6 +2,7 @@ name: Hunter Pass Phoenix-1 keeper (release gated)
 on:
   schedule:
     - cron: '17 5 * * *'
+    - cron: '7,17 16 * * 0'
     - cron: '17 17 * * 0'
     - cron: '7,27,47 18-22 * * 0'
   workflow_dispatch:
@@ -20,7 +21,8 @@ jobs:
   keeper:
     if: ${{ github.ref == 'refs/heads/main' && vars.HUNTER_PASS_LIVE == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The long native VDF prover may need hours, not 15 minutes.
+    timeout-minutes: 350
     environment: hunter-pass-production
     steps:
       - name: Validate reviewed source pin
@@ -42,6 +44,9 @@ jobs:
           test -f package-lock.json
           npm ci --ignore-scripts
           node --check bot.mjs
+      - name: Compile native VDF prover
+        working-directory: bot
+        run: cc -O3 -Wall -Wextra hunter_vdf.c -o hunter_vdf -lcrypto
       - name: Execute permissionless keeper
         working-directory: bot
         env:
