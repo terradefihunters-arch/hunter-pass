@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { DirectSecp256k1HdWallet } from '@cosmjs/proto-signing';
 import { SigningCosmWasmClient } from '@cosmjs/cosmwasm-stargate';
 import { GasPrice } from '@cosmjs/stargate';
@@ -28,43 +29,45 @@ const send = async msg => {
   console.log(Object.keys(msg)[0], result.transactionHash);
 };
 
-// Experimental proof producer matching contracts/src/vdf.rs; NOT production-ready.
-const VDF_N = 25195908475657893494027183240048398571429282126204032027777137836043662020707595556264018525880784406918290641249515082189298559149176184502808489120072844992687392807287776735971418347270261896375014971824691165077613379859095700097330459748808428401797429100642458691817195118746121515172654632282216869987549182422433637259085141865462043576798423387184774447920739934236584823824281198163815010674810451660377306056201619676256133844143603833904414952634432190114657544454178424020924616515723350778707749817125772467962926386356373289912154831438167899885040445364023527381951378636564391212010397122822120720357n;
-const VDF_STEPS = 65536;
-const width = 256;
-const enc = x => Buffer.from(x.toString(16).padStart(width*2,'0'),'hex');
-const int = b => BigInt('0x'+Buffer.from(b).toString('hex'));
-const sha = b => createHash('sha256').update(b).digest();
-function square(x,steps) { for(let i=0;i<steps;i++) x=x*x%VDF_N; return x; }
-function modpow(x,e) { let r=1n; while(e>0n){if(e&1n)r=r*x%VDF_N;x=x*x%VDF_N;e>>=1n;} return r; }
-function challenge(x,y,v,t) {
-  const time=Buffer.alloc(8);time.writeBigUInt64BE(BigInt(t));
-  return int(sha(Buffer.concat([Buffer.from('HunterPass/VDF/research/v1'),enc(VDF_N),time,enc(x),enc(y),enc(v)])).subarray(0,16));
-}
+// Compiled OpenSSL helper. No wallet secrets are passed to the child.
+// 2^32 sequential steps; short proofs are rejected by deployed WASM.
+const VDF_STEPS = 4294967296;
+const prover = fileURLToPath(new URL('./hunter_vdf', import.meta.url));
 function makeVdfProof(seed) {
-  const b=Buffer.from(seed,'base64');
-  if(b.length!==32)throw Error('Invalid VDF seed');
-  let x=int(b);x=x*x%VDF_N;
-  let y=square(x,VDF_STEPS), t=VDF_STEPS;
-  const output=enc(y).toString('base64'),proof=[];
-  while(t>1) {
-    const v=square(x,t/2), r=challenge(x,y,v,t);
-    proof.push(enc(v).toString('base64'));
-    x=modpow(x,r)*v%VDF_N; y=modpow(v,r)*y%VDF_N; t/=2;
-  }
-  if(x*x%VDF_N!==y)throw Error('VDF transcript failed');
+  const b = Buffer.from(seed,'base64');
+  if (b.length !== 32) throw Error('Invalid VDF seed');
+  const result = execFileSync(prover,[b.toString('hex'),String(VDF_STEPS)],{
+    encoding:'utf8', timeout:5*60*60*1000, maxBuffer:128*1024,
+    env:{PATH:process.env.PATH||'/usr/bin:/bin'}
+  }).trim().split(/\r?\n/);
+  if(result.length!==33 || result.some(v=>!(/^[0-9a-f]{512}$/.test(v)))) throw Error('Invalid VDF prover output');
+  const [output,...proof]=result.map(v=>Buffer.from(v,'hex').toString('base64'));
   return {output,proof};
 }
 
-// The experimental VDF seed is stored by StartDraw. The keeper submits a proof.
-// Start block selection is not unbiased entropy: production remains disabled.
+// Experimental exact-height capture is not reliable with a periodic keeper.
+// An authenticated historical block proof must replace it before mainnet release.
 async function draw() {
   let status = await query({ get_draw_status: {} });
   const now = Date.parse((await client.getBlock()).header.time) / 1000;
   if (!Number.isFinite(now)) throw new Error('Invalid chain block time');
-  if (!status.pending_draw && now >= Number(status.next_draw_at)) {
-    await send({ start_draw: {} });
-    status = await query({ get_draw_status: {} });
+  if (!status.pending_draw) {
+    const scheduled=Number(status.next_draw_at);
+    const cutoff=scheduled-7200;
+    let plan=await query({get_vdf_plan:{}});
+    if (!plan && now>=cutoff && now<cutoff+1800) {
+      await send({plan_draw:{}});
+      plan=await query({get_vdf_plan:{}});
+    }
+    const height=Number(await client.getHeight());
+    if (now>=scheduled+86400 ||
+        (now>=scheduled && Number((await query({get_config:{}})).active_nft_count)===0) ||
+        (plan && height===Number(plan.target_height))) {
+      await send({start_draw:{}});
+      status=await query({get_draw_status:{}});
+    } else if (plan && height>Number(plan.target_height)) {
+      console.error('Exact target capture missed; no replacement block allowed.');
+    }
   }
   if (!status.pending_draw) return;
   let payout = await query({ get_payout_status: {} });
