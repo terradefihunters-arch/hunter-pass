@@ -58,16 +58,21 @@ jobs:
           import sys, subprocess
           from hashlib import sha256
           sys.path.insert(0, 'research')
-          from hunter_vdf_probe import N, T, verify
-          seed = sha256(b'Hunter Pass synthetic test week 1').digest()
-          output = subprocess.check_output(['/tmp/hunter_vdf', seed.hex(), str(T)]).splitlines()
-          assert len(output) == 17 and all(len(v) == 512 for v in output)
-          y, *proof = [int(v, 16) for v in output]
-          x = pow(int.from_bytes(seed, 'big'), 2, N)
-          assert verify(x, y, T, proof)
-          assert sha256(y.to_bytes(256, 'big')).hexdigest() == '16731d13ef05c1ca9fc3ee1543d8d1787a32fbb2edffff09719291b3527e3014'
-          assert not verify(x, y+1, T, proof)
-          print('Native prover short vector and negative test passed; full long proof is not run in CI.')
+          from hunter_vdf_probe import N, T, verify, square, prove
+          for label in [b'Hunter Pass synthetic test week 1', b'Hunter Pass cross-platform test week 2']:
+              seed = sha256(label).digest()
+              output = subprocess.check_output(['/tmp/hunter_vdf', seed.hex(), str(T)]).splitlines()
+              assert len(output) == 17 and all(len(v) == 512 for v in output), 'Incorrect native output format'
+              y, *proof = [int(v, 16) for v in output]
+              x = pow(int.from_bytes(seed, 'big'), 2, N)
+              reference = square(x, T)
+              assert y == reference, 'Native VDF output differs from Python'
+              assert proof == prove(x, reference, T), 'Native VDF proof differs from Python'
+              assert verify(x, y, T, proof), 'Native proof does not verify'
+              assert not verify(x, y+1, T, proof), 'Tampered result accepted'
+              if label == b'Hunter Pass synthetic test week 1':
+                  assert sha256(y.to_bytes(256, 'big')).hexdigest() == '16731d13ef05c1ca9fc3ee1543d8d1787a32fbb2edffff09719291b3527e3014', 'Known test vector mismatch'
+          print('Two native prover vectors and negative tests passed; full long proof is not run in CI.')
           PY
 
       # 4. CosmWasm sözleşmesini derle ve optimize et
