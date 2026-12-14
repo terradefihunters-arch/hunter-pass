@@ -268,6 +268,8 @@ pub enum ExecuteMsg {
     ExpireDraw {},
     ProcessPayouts {},
 
+    // Internal, no-funds self-check, executed atomically after instantiation.
+    VerifyImmutableDeployment {},
     // The sole privileged operation: move the entire actual bonded stake.
     UpdateValidator { new_validator: String },
 }
@@ -577,7 +579,6 @@ pub fn instantiate(
     msg: InstantiateMsg,
 ) -> StdResult<Response> {
     ensure_development_chain(&env)?;
-    if env.block.chain_id == "phoenix-1" { require_no_migration_admin(deps.as_ref(), &env)?; }
     if !info.funds.is_empty() || msg.denom.as_deref().unwrap_or("uluna") != "uluna" {
         return Err(StdError::generic_err("Instantiate requires uluna configuration and no funds."));
     }
@@ -654,10 +655,22 @@ pub fn instantiate(
         )
         .map_err(|err| StdError::generic_err(format!("CW721 init failed: {err}")))?;
 
-    Ok(Response::new()
+    let mut response = Response::new()
         .add_attribute("action", "instantiate")
         .add_attribute("admin", admin)
-        .add_attribute("validator", validator))
+        .add_attribute("validator", validator);
+    if env.block.chain_id == "phoenix-1" {
+        // wasmd persists ContractInfo after instantiate returns, before
+        // dispatching response messages. A direct query inside instantiate
+        // is too early. This atomic self-check fails the entire deployment
+        // if a chain-level migration admin was supplied.
+        response = response.add_message(WasmMsg::Execute {
+            contract_addr: env.contract.address.to_string(),
+            msg: to_json_binary(&ExecuteMsg::VerifyImmutableDeployment {})?,
+            funds: vec![],
+        });
+    }
+    Ok(response)
 }
 
 #[entry_point]
@@ -737,6 +750,14 @@ pub fn execute(
         ExecuteMsg::ProcessPayouts {} => {
             no_draw_funds(&info)?;
             execute_process_payouts(deps, env)
+        },
+        ExecuteMsg::VerifyImmutableDeployment {} => {
+            no_draw_funds(&info)?;
+            if info.sender != env.contract.address {
+                return Err(StdError::generic_err("Deployment verification is self-only."));
+            }
+            require_no_migration_admin(deps.as_ref(), &env)?;
+            Ok(Response::new().add_attribute("action", "verified_immutable_deployment"))
         },
         ExecuteMsg::UpdateValidator { new_validator } =>
             execute_update_validator(deps, env, info, new_validator),
@@ -2514,6 +2535,33 @@ mod immutable_admin_tests {
     use super::*;
     use cosmwasm_std::{coins, from_json, Timestamp};
     use cosmwasm_std::testing::{mock_dependencies, mock_env, mock_info};
+
+    #[test]
+    fn immutable_deployment_self_check_rejects_chain_admin() {
+        use cosmwasm_std::{ContractInfoResponse, ContractResult, SystemResult, WasmQuery};
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        let address = env.contract.address.to_string();
+        let sender = env.contract.address.as_str();
+        for admin in [Some("migration-admin".to_string()), None] {
+            let expected = admin.is_none();
+            let address = address.clone();
+            deps.querier.update_wasm(move |q| {
+                match q {
+                    WasmQuery::ContractInfo { contract_addr } if contract_addr == &address => {
+                        let mut ci = ContractInfoResponse::default();
+                        ci.admin = admin.clone();
+                        SystemResult::Ok(ContractResult::Ok(to_json_binary(&ci).unwrap()))
+                    },
+                    _ => SystemResult::Ok(ContractResult::Err("Unexpected query".into())),
+                }
+            });
+            assert!(execute(deps.as_mut(), env.clone(), mock_info("admin", &[]),
+                ExecuteMsg::VerifyImmutableDeployment {}).is_err());
+            assert_eq!(execute(deps.as_mut(), env.clone(), mock_info(sender, &[]),
+                ExecuteMsg::VerifyImmutableDeployment {}).is_ok(), expected);
+        }
+    }
 
     #[test]
     fn migration_rejection_keeps_positions_and_indexed_exits() {
