@@ -171,6 +171,17 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     let share=Uint128::new(pot.u128()/2);
     assert_eq!(balance(&app,&alice),share);
     assert_eq!(balance(&app,&bob),share);
+    let paid:WinnerReceiptPage=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetWinnerReceipts{week:1,start_after:None,limit:Some(1)}).unwrap();
+    assert_eq!(paid.receipts.len(),1);
+    assert_eq!(paid.receipts[0].amount_amp,share);
+    assert!(paid.next_cursor.is_some());
+    let next:WinnerReceiptPage=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetWinnerReceipts{week:1,start_after:paid.next_cursor,limit:Some(1)}).unwrap();
+    assert_eq!(next.receipts.len(),1);
+    assert_eq!(next.receipts[0].amount_amp,share);
+    assert_ne!(paid.receipts[0].token_id,next.receipts[0].token_id);
+    assert_ne!(paid.receipts[0].recipient,next.receipts[0].recipient);
+    assert!(next.next_cursor.is_none());
+
     assert_eq!(vault_data(&app).available_amp_luna,pot-share-share);
     assert_eq!(vault_data(&app).reserved_amp_luna,Uint128::zero());
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessPayouts{},&[]).is_err());
