@@ -5,11 +5,11 @@
 - Reveal the same number and backup salt from 16:00 UTC inclusive to 16:15 UTC exclusive. The browser derives a 64-byte secret locally and commits its address/chain/contract/week-bound hash. Store the number and salt privately.
 - One valid reveal suffices if at least one active NFT exists. Zero reveals or zero NFTs: permissionlessly advance the week, no payout, jackpot rolls over.
 - After the reveal deadline anyone may start the draw. A fixed-size XOR of domain-separated address-bound hashes and the reveal count define the seed; no caller timing, block hash, Drand, or external randomness is used. The seed is fixed once the window closes. Anyone may submit the fixed long VDF proof, and the contract derives six numbers and determines winners. Manual payout batches transfer only the recorded prize to eligible NFT owners. No timeout/reroll once there is a valid pending challenge.
-- Harvest, convert, unstake processing, draw and proof/payout operations are manual; no automatic keeper or mnemonic. Gas is paid by the signer. No new reimbursement or fee rules.
+- Harvest, convert, unstake processing, draw and proof/payout operations are manual; no automatic keeper or mnemonic. Gas is paid by the signer. Conversion retains native LUNA from the existing 10% protocol fee until the draw reward reserve reaches 10 LUNA. The first valid proof submitter receives up to 10 LUNA from this reserve, once per successful week; no reward for merely starting, invalid proofs or empty draws. Underfunded weeks pay less (or zero); jackpot and principal are not charged. Proof copying/front-running and fee accounting require review.
 - Existing 100/90 LUNA principal terms, ampLUNA jackpot, 90/10 reward split, and validator-only internal admin remain. No chain-level migration admin or arbitrary withdrawals.
 
 ## Manual proof
-From the website's fixed challenge JSON, save it as challenge.json.
+The Complete Draw button starts or resumes the draw, computes the proof in a browser worker, and requests wallet approvals for verification and payout batches. Computation may take hours or longer; the tab must remain open. Browser speed and live transaction gas are not yet verified. The offline fallback remains available under Advanced. From the website's fixed challenge JSON, save it as challenge.json.
 Linux: install C compiler and OpenSSL development headers; compile with:
 ```sh
 cc -O3 -Wall -Wextra manual/hunter_vdf.c -o manual/hunter_vdf -lcrypto
