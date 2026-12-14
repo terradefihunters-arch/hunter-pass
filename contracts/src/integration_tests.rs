@@ -166,7 +166,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessPayouts{},&[]).is_err());
     let counts:NftCountsResponse=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetNftCounts{}).unwrap();
     assert_eq!(counts.active,3);
-    app.update_block(|b|{b.time=b.time.plus_seconds(2*DAY_SECS+1);b.height+=1;});
+    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW+2*DAY_SECS+21);b.height+=1;});
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessDueUnstakes{limit:None},&[]).unwrap();
     let cfg:Config=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetConfig{}).unwrap();
     assert_eq!(cfg.total_staked_uluna,Uint128::new(360_000_000));
