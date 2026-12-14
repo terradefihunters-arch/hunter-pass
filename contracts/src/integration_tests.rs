@@ -91,7 +91,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(token.as_str(),ERIS_MAINNET_TOKEN);
     assert_eq!(hub.as_str(),ERIS_MAINNET_HUB);
     let p=app.instantiate_contract(principal_id,admin.clone(),&InstantiateMsg {
-        admin:None,validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
+        admin:None,validator:"validator".into(),validators:None,denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
     },&[],"principal",None).unwrap();
     assert!(app.wrap().query_wasm_contract_info(p.clone()).unwrap().admin.is_none());
@@ -225,7 +225,7 @@ fn validator_only_manager_moves_bonded_pool_without_touching_exits_or_wallets() 
     app.update_block(|b|{b.chain_id="hunter-pass-local".into();b.time=Timestamp::from_seconds(start);});
     let code=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_reply(reply).with_migrate(migrate)));
     let p=app.instantiate_contract(code,admin.clone(),&InstantiateMsg {
-        admin:Some(admin.to_string()),validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
+        admin:Some(admin.to_string()),validator:"validator".into(),validators:None,denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
     },&[],"immutable",None).unwrap();
     assert!(app.wrap().query_wasm_contract_info(p.clone()).unwrap().admin.is_none());
