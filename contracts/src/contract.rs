@@ -95,6 +95,17 @@ fn ensure_burn_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()>
 // Experimental VDF draw: no external beacon; only development chains.
 const VDF_DRAW_TIMEOUT_SECS: u64 = DAY_SECS;
 const VDF_MIN_BLOCKS: u64 = 5;
+const VDF_ESTIMATED_BLOCK_SECS: u64 = 6;
+const VDF_PLAN_WINDOW_SECS: u64 = 30 * 60;
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct VdfPlan {
+    pub week: u64,
+    pub scheduled_at: u64,
+    pub anchor_height: u64,
+    pub anchor_time: u64,
+    pub target_height: u64,
+}
+const VDF_PLAN: Item<VdfPlan> = Item::new("experimental_vdf_future_plan_v1");
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct VdfChallenge {
     pub week: u64,
@@ -251,6 +262,7 @@ pub enum ExecuteMsg {
     SyncDonations {},
     HarvestRewards {},
     ConvertRewards {},
+    PlanDraw {},
     StartDraw {},
     ResolveDraw { output: Binary, proof: Vec<Binary> },
     ExpireDraw {},
@@ -301,6 +313,7 @@ pub enum QueryMsg {
     GetRecentNumberDraws { limit: Option<u32> },
     GetDrawStatus {},
     GetVdfChallenge {},
+    GetVdfPlan {},
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -704,6 +717,10 @@ pub fn execute(
         ExecuteMsg::SyncDonations {} => sync_donations(deps, env, info),
         ExecuteMsg::HarvestRewards {} => harvest_rewards(deps, env, info),
         ExecuteMsg::ConvertRewards {} => convert_rewards(deps, env, info),
+        ExecuteMsg::PlanDraw {} => {
+            no_draw_funds(&info)?;
+            execute_plan_draw(deps, env)
+        },
         ExecuteMsg::StartDraw {} => {
             no_draw_funds(&info)?;
             execute_start_draw(deps, env)
@@ -905,6 +922,9 @@ fn execute_burn_pass(
     let mut config = CONFIG.load(deps.storage)?;
     ensure_burn_open(env.block.time.seconds(), config.next_draw_at,
         PENDING_DRAW.may_load(deps.storage)?.is_some())?;
+    if VDF_PLAN.may_load(deps.storage)?.map(|p| env.block.height >= p.target_height).unwrap_or(false) {
+        return Err(StdError::generic_err("Target block reached; settle or expire the draw before burning."));
+    }
     let token = nft_contract().tokens.load(deps.storage, &token_id.to_string())?;
     if token.owner != info.sender {
         return Err(StdError::generic_err("Yalnizca Pass'in mevcut sahibi burn yapabilir."));
@@ -1252,6 +1272,35 @@ fn execute_claim_redemption(
         .add_attribute("amount_uluna", entry.amount_uluna.to_string()))
 }
 
+/// Development-only planning. A real deployment requires independently
+/// authenticated finalized target data, not just the host block time.
+fn execute_plan_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
+    if env.block.chain_id == "phoenix-1" {
+        return Err(StdError::generic_err("Authenticated target block source not implemented."));
+    }
+    let config = CONFIG.load(deps.storage)?;
+    let now = env.block.time.seconds();
+    let scheduled = config.next_draw_at;
+    let cutoff = scheduled.checked_sub(MINT_CLOSE_BEFORE_SECS)
+        .ok_or_else(|| StdError::generic_err("Invalid draw cutoff."))?;
+    if !is_scheduled_draw(scheduled) || now < cutoff || now >= cutoff + VDF_PLAN_WINDOW_SECS
+        || PENDING_DRAW.may_load(deps.storage)?.is_some() || VDF_PLAN.may_load(deps.storage)?.is_some() {
+        return Err(StdError::generic_err("Plan once during the first 30 minutes after entry cutoff."));
+    }
+    let remaining = scheduled - now;
+    let distance = (remaining + VDF_ESTIMATED_BLOCK_SECS - 1) / VDF_ESTIMATED_BLOCK_SECS;
+    let plan = VdfPlan {
+        week: config.current_week.checked_add(1).ok_or_else(|| StdError::generic_err("Week overflow."))?,
+        scheduled_at: scheduled,
+        anchor_height: env.block.height, anchor_time: now,
+        target_height: env.block.height.checked_add(distance).ok_or_else(|| StdError::generic_err("Height overflow."))?,
+    };
+    VDF_PLAN.save(deps.storage, &plan)?;
+    Ok(Response::new().add_attribute("action", "plan_vdf_draw")
+        .add_attribute("week", plan.week.to_string())
+        .add_attribute("target_height", plan.target_height.to_string()))
+}
+
 /// Starts a scheduled draw and reserves the deterministic pre-cutoff jackpot.
 fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     let mut config = CONFIG.load(deps.storage)?;
@@ -1259,29 +1308,41 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     if PENDING_DRAW.may_load(deps.storage)?.is_some() {
         return Err(StdError::generic_err("Previous draw is still unresolved."));
     }
-    if now < config.next_draw_at {
+    let scheduled = config.next_draw_at;
+    let cutoff = scheduled.checked_sub(MINT_CLOSE_BEFORE_SECS).ok_or_else(|| StdError::generic_err("Invalid cutoff."))?;
+    if now < cutoff {
         return Err(StdError::generic_err("The weekly draw is not yet due."));
     }
-    let scheduled = config.next_draw_at;
     if !is_scheduled_draw(scheduled) {
         return Err(StdError::generic_err("Invalid weekly draw schedule."));
     }
     let week = config.current_week.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Draw week overflow."))?;
     config.next_draw_at = next_sunday_draw(scheduled)?;
-    if config.active_nft_count == 0 || now >= scheduled.checked_add(VDF_DRAW_TIMEOUT_SECS).ok_or_else(|| StdError::generic_err("Draw deadline overflow."))? {
+    if (config.active_nft_count == 0 && now >= scheduled) || now >= scheduled.checked_add(VDF_DRAW_TIMEOUT_SECS).ok_or_else(|| StdError::generic_err("Draw deadline overflow."))? {
         // No eligible NFT; do not pay or consume any reserved rewards.
         config.current_week = week;
         CONFIG.save(deps.storage, &config)?;
+        VDF_PLAN.remove(deps.storage);
         return Ok(Response::new().add_attribute("action", if config.active_nft_count == 0 { "skip_empty_draw" } else { "skip_expired_draw" })
             .add_attribute("week", week.to_string()));
     }
 
-    // DEVELOPMENT ONLY: block height/time is authenticated by the host but
-    // selectable by the start caller/proposer. NOT secure lottery entropy.
-    // Fixed after start; no caller-supplied seed or proof parameters.
-    let target_round = env.block.height; // legacy response field: source block height
-    let mut material = b"HunterPass/experimental-vdf/seed/v1".to_vec();
+    // DEVELOPMENT ONLY: capture the exact preplanned block. This is the
+    // host's height/time, NOT its real hash. No late capture or alternate
+    // target is accepted. A verified historical hash source is still needed.
+    if env.block.chain_id == "phoenix-1" {
+        return Err(StdError::generic_err("Authenticated target block source not implemented."));
+    }
+    if config.active_nft_count == 0 {
+        return Err(StdError::generic_err("Empty draw can be skipped at its scheduled time."));
+    }
+    let plan = VDF_PLAN.load(deps.storage)?;
+    if plan.week != week || plan.scheduled_at != scheduled || env.block.height != plan.target_height {
+        return Err(StdError::generic_err("Only the preplanned target height is accepted."));
+    }
+    let target_round = plan.target_height;
+    let mut material = b"HunterPass/experimental-vdf/fixed-target-time/v2".to_vec();
     material.extend_from_slice(&vdf::hash(env.block.chain_id.as_bytes()));
     material.extend_from_slice(&vdf::hash(env.contract.address.as_bytes()));
     material.extend_from_slice(&week.to_be_bytes());
@@ -1328,6 +1389,7 @@ fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw
     DRAW_POT.remove(storage);
     PENDING_DRAW.remove(storage);
     VDF_CHALLENGE.remove(storage);
+    VDF_PLAN.remove(storage);
     Ok(())
 }
 
@@ -1382,6 +1444,7 @@ fn execute_expire_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     CONFIG.save(deps.storage, &cfg)?;
     PENDING_DRAW.remove(deps.storage);
     VDF_CHALLENGE.remove(deps.storage);
+    VDF_PLAN.remove(deps.storage);
     DRAW_POT.remove(deps.storage);
     Ok(Response::new().add_attribute("action", "expire_vdf_draw")
         .add_attribute("week", pending.week.to_string()))
@@ -1758,6 +1821,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&DrawsResponse { draws })
         }
         QueryMsg::GetVdfChallenge {} => to_json_binary(&VDF_CHALLENGE.may_load(deps.storage)?),
+        QueryMsg::GetVdfPlan {} => to_json_binary(&VDF_PLAN.may_load(deps.storage)?),
         QueryMsg::GetDrawStatus {} => {
             let config = CONFIG.load(deps.storage)?;
             let pending_draw = PENDING_DRAW.may_load(deps.storage)?;
