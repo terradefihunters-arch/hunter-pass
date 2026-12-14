@@ -103,6 +103,7 @@ function mount(){
     finally{if(client)client.disconnect();busy=false;update()}
   }
   $("entropy-generate").onclick=()=>{$("entropy-number").value=BigInt("0x"+hex(crypto.getRandomValues(new Uint8Array(32)))).toString();if(!$("entropy-salt").value)$("entropy-salt").value=hex(crypto.getRandomValues(new Uint8Array(64)));status("Save your number and backup salt privately before committing.");};
+  $("entropy-show").onclick=()=>{$("entropy-number").type=$("entropy-number").type==="password"?"text":"password"};
   $("entropy-refresh").onclick=()=>run("refresh");
   for(const [id,a] of [["entropy-commit","commit"],["entropy-reveal","reveal"],["manual-draw","start"],["proof-submit","proof"],["manual-harvest","harvest"],["manual-convert","convert"],["manual-unstake","unstake"]])$(id).onclick=()=>run(a);
   $("entropy-refresh").disabled=!enabled(cfg);
