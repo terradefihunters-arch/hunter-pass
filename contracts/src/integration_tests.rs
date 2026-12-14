@@ -168,23 +168,27 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     assert_eq!(bounty(&app),retained);
     // Real staking-module unbond and claim succeed before any VDF proof.
-    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW+2*DAY_SECS+21);b.height+=1;});
+    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW+5*DAY_SECS+21);b.height+=1;});
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessDueUnstakes{limit:None},&[]).unwrap();
     let cfg:Config=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetConfig{}).unwrap();
-    assert_eq!(cfg.total_staked_uluna,Uint128::new(460_000_000));
-    assert_eq!(cfg.pending_claim_uluna,Uint128::new(90_000_000));
+    assert_eq!(cfg.total_staked_uluna,Uint128::new(370_000_000));
+    assert_eq!(cfg.pending_claim_uluna,Uint128::new(180_000_000));
     let liquid_before=app.wrap().query_balance(p.clone(),"uluna").unwrap().amount;
     app.update_block(|b|{b.time=b.time.plus_seconds(TERRA_UNBONDING_SECS+1);b.height+=1;});
     // cw-multi-test 0.20.1 processes staking queue against the OLD block
     // before updating time. An additional block actually releases principal.
     assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).is_err());
     app.update_block(|b|{b.height+=1;});
-    assert_eq!(app.wrap().query_balance(p.clone(),"uluna").unwrap().amount,liquid_before+Uint128::new(90_000_000));
+    assert_eq!(app.wrap().query_balance(p.clone(),"uluna").unwrap().amount,liquid_before+Uint128::new(180_000_000));
     let alice_before=app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount;
     assert!(app.execute_contract(bob.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).is_err());
     app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).unwrap();
     assert_eq!(app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount,alice_before+Uint128::new(90_000_000));
     assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:3},&[]).is_err());
+    // Even the NFT burned AFTER cutoff can fully redeem while its prize stays eligible.
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:1},&[]).unwrap();
+    assert_eq!(app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount,alice_before+Uint128::new(180_000_000));
+    assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:1},&[]).is_err());
     let still_pending:Option<VdfChallenge>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfChallenge{}).unwrap();
     assert_eq!(still_pending.unwrap().seed.as_slice(),&seed);
     let keeper_before=app.wrap().query_balance(keeper.clone(),"uluna").unwrap().amount;
