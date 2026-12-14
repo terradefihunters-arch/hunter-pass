@@ -1,7 +1,6 @@
 //! Transaction-level local chain simulation of the single Hunter Pass contract.
 //! Eris is a controlled mock hub with real CW20-base.
-//! A fixed synthetic VDF seed is injected ONLY in the integration fixture
-//! after the real StartDraw reserves the jackpot. No production override exists.
+//! Uses a genuine one-participant commit/reveal challenge and short test VDF.
 use super::*;
 use cosmwasm_std::{coins, Addr, Api, Decimal, Storage, Timestamp, Validator};
 use cw_multi_test::{AddressGenerator, AppBuilder, ContractWrapper, Executor, StakingInfo, WasmKeeper};
@@ -9,7 +8,7 @@ use cw_multi_test::error::AnyResult;
 use cw20::{BalanceResponse, Cw20Coin, Cw20ExecuteMsg, Cw20QueryMsg, MinterResponse};
 const FEE: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
 const DRAW: u64 = 1798999200;
-fn fixture_seed() -> [u8;32] { vdf::hash(b"Hunter Pass integration fixture v1") }
+
 
 struct TestAddresses;
 impl AddressGenerator for TestAddresses {
@@ -56,20 +55,10 @@ fn hub_exec(deps: DepsMut, _: Env, info: MessageInfo, msg: HubMsg) -> StdResult<
         }
     }
 }
-// Test-only wrapper selects a fixed VDF seed; all other messages
-// execute the unmodified principal contract, including payout and replies.
-fn fixture_execute(mut deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
-    let is_start=matches!(&msg,ExecuteMsg::StartDraw {});
-    // Exercise the actual chain-level immutable check in the local integration fixture.
+// Exercise immutable deployment verification and the actual draw logic.
+fn fixture_execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
     require_no_migration_admin(deps.as_ref(), &env)?;
-    let res=execute(deps.branch(),env,info,msg)?;
-    if is_start {
-        if let Some(mut challenge)=VDF_CHALLENGE.may_load(deps.storage)? {
-            challenge.seed=Binary::from(fixture_seed().to_vec());
-            VDF_CHALLENGE.save(deps.storage,&challenge)?;
-        }
-    }
-    Ok(res)
+    execute(deps,env,info,msg)
 }
 
 #[test]
@@ -109,7 +98,12 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     let migration = MigrateMsg {new_entry_deposit_uluna:None,new_exit_return_uluna:None,
         new_extra_stake_secs:None,new_unbonding_secs:None,new_validator:None,new_next_draw_at:None};
     assert!(app.migrate_contract(admin.clone(),p.clone(),&migration,principal_id).is_err());
-    let seed=fixture_seed();
+    let secret=Binary::from(vec![77u8;64]);
+    let env=Env{block:app.block_info(),transaction:None,contract:cosmwasm_std::ContractInfo{address:p.clone()}};
+    let commitment=Binary::from(entropy_digest(b"HunterPass/commit/v1",&env,1,alice.as_str(),secret.as_slice()).to_vec());
+    let acc=entropy_digest(b"HunterPass/contribution/v1",&env,1,alice.as_str(),secret.as_slice());
+    let seed=pool_seed(&env,&EntropyPool{week:1,committed:1,revealed:1,accumulator:acc});
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::CommitEntropy{commitment},&[]).unwrap();
     let (output,proof)=vdf::prove(&seed);
     let numbers=sample_six(vdf::verify(&seed,&output,&proof).unwrap()).unwrap();
     let other=if numbers==[1,2,3,4,5,6]{[1,2,3,4,5,7]}else{[1,2,3,4,5,6]};
@@ -150,20 +144,15 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(balance(&app,&Addr::unchecked(FEE)),fee);
     assert_eq!(balance(&app,&p),pot);
     app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS);b.height+=1;});
-    app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::PlanDraw{},&[]).unwrap();
-    let plan:Option<VdfPlan>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfPlan{}).unwrap();
-    let plan=plan.unwrap();
-    assert_eq!(plan.target_height-plan.anchor_height,1200);
-    assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::PlanDraw{},&[]).is_err());
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).is_err());
-    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW);b.height=plan.target_height;});
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::RevealEntropy{secret},&[]).unwrap();
+    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS+REVEAL_WINDOW_SECS);b.height+=1;});
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).unwrap();
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     let challenge:Option<VdfChallenge>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfChallenge{}).unwrap();
     let challenge=challenge.unwrap();
     assert_eq!(challenge.seed.as_slice(),&seed);
-    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{output:output.clone(),proof:proof.clone()},&[]).is_err());
-    app.update_block(|b|{b.height+=VDF_MIN_BLOCKS;b.time=b.time.plus_seconds(20);});
+    assert_eq!(challenge.revealed,1);
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{output:Binary::from(vec![0u8;256]),proof:proof.clone()},&[]).is_err());
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{output,proof},&[]).unwrap();
