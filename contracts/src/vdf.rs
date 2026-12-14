@@ -6,8 +6,17 @@ use cosmwasm_std::{Binary, StdError, StdResult};
 use num_bigint::BigUint;
 use sha2::{Digest, Sha256};
 
-pub const STEPS: u64 = 65_536;
-pub const PROOF_LEN: usize = 16;
+// Long-delay candidate: ~73 minutes evaluation on one measured native CPU.
+// This is a benchmark-based candidate, NOT a guaranteed security delay.
+pub const LONG_STEPS: u64 = 1u64 << 32;
+pub const TEST_STEPS: u64 = 1u64 << 16;
+// Short computation only in the Rust unit-test binary; compiled WASM always
+// uses LONG_STEPS, and never accepts the short fixture proof.
+#[cfg(not(test))]
+pub const STEPS: u64 = LONG_STEPS;
+#[cfg(test)]
+pub const STEPS: u64 = TEST_STEPS;
+pub const PROOF_LEN: usize = STEPS.trailing_zeros() as usize;
 const WIDTH: usize = 256;
 const MODULUS: &str = "25195908475657893494027183240048398571429282126204032027777137836043662020707595556264018525880784406918290641249515082189298559149176184502808489120072844992687392807287776735971418347270261896375014971824691165077613379859095700097330459748808428401797429100642458691817195118746121515172654632282216869987549182422433637259085141865462043576798423387184774447920739934236584823824281198163815010674810451660377306056201619676256133844143603833904414952634432190114657544454178424020924616515723350778707749817125772467962926386356373289912154831438167899885040445364023527381951378636564391212010397122822120720357";
 fn err() -> StdError { StdError::generic_err("Invalid experimental VDF proof") }
@@ -46,11 +55,14 @@ fn challenge(x: &BigUint, y: &BigUint, v: &BigUint, t: u64, n: &BigUint) -> BigU
     BigUint::from_bytes_be(&h.finalize()[..16])
 }
 pub fn verify(seed: &[u8], output: &Binary, proof: &[Binary]) -> StdResult<[u8; 32]> {
-    if proof.len() != PROOF_LEN { return Err(err()); }
+    verify_at_steps(seed, output, proof, STEPS)
+}
+fn verify_at_steps(seed: &[u8], output: &Binary, proof: &[Binary], steps: u64) -> StdResult<[u8; 32]> {
+    if (steps != LONG_STEPS && steps != TEST_STEPS) || proof.len() != steps.trailing_zeros() as usize { return Err(err()); }
     let n = modulus();
     let mut x = base(seed, &n)?;
     let mut y = decode(output, &n)?;
-    let mut t = STEPS;
+    let mut t = steps;
     for part in proof {
         let v = decode(part, &n)?;
         let r = challenge(&x, &y, &v, t, &n);
@@ -91,6 +103,15 @@ pub fn prove(seed: &[u8]) -> (Binary, Vec<Binary>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_parameter_rejects_short_proof() {
+        assert_eq!(LONG_STEPS, 4_294_967_296);
+        assert_eq!(LONG_STEPS.trailing_zeros(), 32);
+        let seed = hash(b"Hunter Pass synthetic test week 1");
+        let (output, proof) = prove(&seed);
+        assert_eq!(proof.len(), 16);
+        assert!(verify_at_steps(&seed, &output, &proof, LONG_STEPS).is_err());
+    }
     #[test]
     fn proof_roundtrip_and_tampering() {
         let seed = hash(b"Hunter Pass synthetic test week 1");
