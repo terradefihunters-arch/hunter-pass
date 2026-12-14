@@ -91,19 +91,6 @@ function makeReader(config,fetcher){
     if(next!==null)assert(p.draws.length===10&&next===smallUint(p.draws[9].week),"Invalid draw cursor");
     return {draws:p.draws,next};
   }
-  async function contractInfo(cfg,vault){
-    const res=await get("/cosmwasm/wasm/v1/contract/"+config.principal);
-    const c=res?.contract_info;
-    assert(c&&(!res.address||res.address===config.principal)&&smallUint(c.code_id)>0,"Contract metadata unavailable");
-    const code=await get("/cosmwasm/wasm/v1/code/"+c.code_id);
-    const raw=code?.code_info?.data_hash;
-    assert(typeof raw==="string","Code checksum unavailable");
-    let hash=/^[a-fA-F0-9]{64}$/.test(raw)?raw.toUpperCase():Array.from(Uint8Array.from(atob(raw),x=>x.charCodeAt(0)),b=>b.toString(16).padStart(2,"0")).join("").toUpperCase();
-    assert(/^[A-F0-9]{64}$/.test(hash),"Invalid code checksum");
-    assert(!c.admin||terraAddress(c.admin),"Invalid migration admin");
-    assert(typeof cfg.validator==="string"&&/^terravaloper1[0-9a-z]{38}$/.test(cfg.validator),"Invalid validator");
-    return {address:config.principal,codeId:String(c.code_id),checksum:hash,admin:c.admin||null,validator:cfg.validator,fee:vault.protocol_fee_recipient,amp:vault.token};
-  }
   async function winnerPage(week,cursor=null){
     const page=await smart(config.principal,{get_winner_receipts:{week:smallUint(week),start_after:cursor,limit:10}});
     assert(Array.isArray(page?.receipts)&&page.receipts.length<=10,"Invalid winner receipt page");
@@ -163,7 +150,7 @@ function makeReader(config,fetcher){
     }));
     return {passes,exits:exits.exits,nextExit:exits.next,next:tokens.tokens.length===20?tokens.tokens[19]:null};
   }
-  return {configured,publicData,walletData,winnerPage,receiptTx,drawPage,contractInfo,async redemptionData(owner,cursor){await verify();return exitPage(owner,cursor)}};
+  return {configured,publicData,walletData,winnerPage,receiptTx,drawPage,async redemptionData(owner,cursor){await verify();return exitPage(owner,cursor)}};
 }
 function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   const $=id=>doc.getElementById(id),set=(id,value)=>{$(id).textContent=String(value)};
@@ -172,13 +159,8 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
   function balls(parent,nums){parent.replaceChildren();for(const n of nums)parent.append(node("span",n,"ball"+(n==="–"?" empty":"")))}
   let historyGeneration=0,historyHead=null,historyCursor=null,historyBusy=false;
   function clearHistory(message){historyGeneration++;historyHead=null;historyCursor=null;historyBusy=false;$("history").replaceChildren(node("p",message,"muted"));$("more-draws").hidden=true;}
-  function clearContract(message){
-    set("deployment-status",message);set("contract-address",reader.configured()?"Not verified":"Not deployed");
-    for(const id of ["contract-code-id","contract-checksum","contract-admin","contract-validator","contract-fee","contract-amp"])set(id,"—");
-  }
   function blankPublic(message){
     clearHistory("No completed on-chain draws");
-    clearContract(reader.configured()?"Metadata unavailable":"Not deployed · mainnet disabled");
     clock=null;for(const id of ["jackpot","stake","active-nfts","nextdraw"])set(id,"—");
     set("payout-status","");set("chain-status",message);
   }
@@ -251,12 +233,6 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     set("payout-status",d.payout?"Payout batches: "+d.payout.processed+" / "+d.payout.winner_count:d.status.pending_draw?"Awaiting commit-reveal VDF proof":"");
     const newest=d.history.length?smallUint(d.history[0].week):0;
     if(historyHead!==newest&&!historyBusy){historyGeneration++;historyCursor=null;loadHistory(false);}
-    const gen=generation;
-    reader.contractInfo(d.cfg,d.vault).then(info=>{
-      if(gen!==generation)return;set("deployment-status","On-chain metadata · Phoenix-1");
-      set("contract-address",info.address);set("contract-code-id",info.codeId);set("contract-checksum",info.checksum);
-      set("contract-admin",info.admin||"None · no migration admin");set("contract-validator",info.validator);set("contract-fee",info.fee);set("contract-amp",info.amp);
-    }).catch(()=>{if(gen===generation)clearContract("Metadata unavailable");});
     set("chain-status","Phoenix-1 · On-chain read-only · "+new Date(d.blockTime).toISOString().slice(11,19)+" UTC");
   }
   function clearPrivate(message){privateNext=null;exitNext=null;$("more-exits").hidden=true;$("more-passes").hidden=true;$("passes").replaceChildren();$("exits").replaceChildren();set("nft-status",message)}
