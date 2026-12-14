@@ -45,7 +45,7 @@ const TERRA_UNBONDING_SECS: u64 = 21 * 86_400;
 const LAST_REDELEGATION_AT: Item<u64> = Item::new("last_redelegation_at_v1");
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 // Immutable worldwide calendar: Sunday 18:00 UTC, no daylight-saving adjustment.
-// Mint and transfers pause Sunday 16:00–22:00 UTC, and while a draw is unresolved.
+// Mint and transfers pause only Sunday 16:00–22:00 UTC; exits remain open.
 const DAY_SECS: u64 = 86_400;
 const DRAW_HOUR_UTC: u64 = 18;
 const MINT_CLOSE_BEFORE_SECS: u64 = 2 * 3_600;
@@ -79,16 +79,9 @@ fn sunday_mint_closed(now: u64) -> bool {
     now >= draw - MINT_CLOSE_BEFORE_SECS && now < draw + MINT_CLOSE_AFTER_SECS
 }
 
-fn ensure_entries_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()> {
-    if pending || now >= next_draw_at || sunday_mint_closed(now) {
-        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 16:00 to 22:00 UTC, or while a draw is unresolved."));
-    }
-    Ok(())
-}
-
-fn ensure_burn_open(now: u64, next_draw_at: u64, pending: bool) -> StdResult<()> {
-    if pending || now >= next_draw_at {
-        return Err(StdError::generic_err("Resolve the scheduled draw before burning a Pass."));
+fn ensure_entries_open(now: u64, _next_draw_at: u64, _pending: bool) -> StdResult<()> {
+    if sunday_mint_closed(now) {
+        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 16:00 to 22:00 UTC."));
     }
     Ok(())
 }
@@ -412,12 +405,50 @@ pub struct DrawsResponse {
 pub const CONFIG: Item<Config> = Item::new("config");
 // Storage layout marker for auditing; migration is permanently rejected.
 const STORAGE_LAYOUT: Item<u32> = Item::new("principal_storage_layout");
-const LAYOUT_VERSION: u32 = 2;
+const LAYOUT_VERSION: u32 = 3;
 const OWNER_EXITS: Map<(&str, u64), ()> = Map::new("owner_unclaimed_exits");
 const ACCOUNTED_AMP: Item<Uint128> = Item::new("single_contract_jackpot");
 const PROTOCOL_FEE_RECIPIENT: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
 const MATCHING_NFTS: Map<(u64, u64), ()> = Map::new("matching_nfts_653");
 const DRAW_POT: Item<Uint128> = Item::new("draw_pot_amp");
+// Lazy cutoff snapshot: no iteration over the entire NFT supply.
+// The first post-cutoff mutation or StartDraw freezes the original cohort.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct DrawSnapshot { week: u64, max_id: u64, active: u64 }
+const DRAW_SNAPSHOT: Item<DrawSnapshot> = Item::new("draw_snapshot_v3");
+const SNAPSHOT_COUNT: Map<u64,(u64,u64)> = Map::new("snapshot_combo_count_v3");
+const SNAPSHOT_OWNER: Map<u64,(u64,String)> = Map::new("snapshot_owner_v3");
+const SNAPSHOT_BURNS: Map<(u64,u64,u64),()> = Map::new("snapshot_burns_v3");
+
+fn freeze_if_due(storage: &mut dyn cosmwasm_std::Storage, cfg: &Config, now: u64) -> StdResult<Option<DrawSnapshot>> {
+    let week=cfg.current_week.checked_add(1).ok_or_else(||StdError::generic_err("Week overflow"))?;
+    if let Some(s)=DRAW_SNAPSHOT.may_load(storage)? {
+        if s.week!=week{return Err(StdError::generic_err("Snapshot week mismatch"));}
+        return Ok(Some(s));
+    }
+    if now<cfg.next_draw_at.saturating_sub(MINT_CLOSE_BEFORE_SECS) {return Ok(None);}
+    let s=DrawSnapshot{week,max_id:cfg.next_token_id.checked_sub(1).ok_or_else(||StdError::generic_err("Token counter underflow"))?,active:cfg.active_nft_count};
+    DRAW_SNAPSHOT.save(storage,&s)?;Ok(Some(s))
+}
+fn freeze_combo(storage:&mut dyn cosmwasm_std::Storage,s:&DrawSnapshot,combo:u64)->StdResult<()>{
+    if SNAPSHOT_COUNT.may_load(storage,combo)?.map(|x|x.0)!=Some(s.week){
+        let count=COMBINATION_COUNTS.may_load(storage,combo)?.unwrap_or_default();
+        SNAPSHOT_COUNT.save(storage,combo,&(s.week,count))?;
+    }Ok(())
+}
+fn freeze_owner(storage:&mut dyn cosmwasm_std::Storage,s:&DrawSnapshot,id:u64,owner:&str)->StdResult<()>{
+    if id<=s.max_id&&SNAPSHOT_OWNER.may_load(storage,id)?.map(|x|x.0)!=Some(s.week){
+        SNAPSHOT_OWNER.save(storage,id,&(s.week,owner.to_string()))?;
+    }Ok(())
+}
+fn advance_missed_schedule(cfg:&mut Config,now:u64)->StdResult<()>{
+    // A delayed round is never rerolled. Once it settles, calendar slots
+    // whose commit cutoff already passed are skipped, not retroactively drawn.
+    if now>=cfg.next_draw_at.saturating_sub(MINT_CLOSE_BEFORE_SECS){
+        cfg.next_draw_at=next_sunday_draw(now.checked_add(MINT_CLOSE_BEFORE_SECS).ok_or_else(||StdError::generic_err("Schedule overflow"))?)?;
+    }Ok(())
+}
+
 const PAYOUT: Item<NumberDraw> = Item::new("number_draw_payout");
 const NUMBER_DRAWS: Map<u64, NumberDraw> = Map::new("number_draw_history");
 const PAYOUT_BATCH_SIZE: usize = 25;
@@ -490,7 +521,7 @@ fn jackpot_balance(deps: Deps, env: &Env) -> StdResult<JackpotBalanceResponse> {
 }
 fn ensure_inflows_open(deps: Deps, env: &Env) -> StdResult<()> {
     let cfg = CONFIG.load(deps.storage)?;
-    if PENDING_DRAW.may_load(deps.storage)?.is_some() || env.block.time.seconds() >= cfg.next_draw_at {
+    if PENDING_DRAW.may_load(deps.storage)?.is_some() || env.block.time.seconds() >= cfg.next_draw_at.saturating_sub(MINT_CLOSE_BEFORE_SECS) {
         return Err(StdError::generic_err("Jackpot cutoff; retry after settlement."));
     }
     Ok(())
@@ -908,6 +939,15 @@ fn execute_cw721_action(
         let config = CONFIG.load(deps.storage)?;
         ensure_entries_open(env.block.time.seconds(), config.next_draw_at,
             PENDING_DRAW.may_load(deps.storage)?.is_some())?;
+        if let Some(snapshot)=freeze_if_due(deps.storage,&config,env.block.time.seconds())?{
+            let token_id=match &msg {
+                Cw721BaseExecuteMsg::TransferNft{token_id,..}|Cw721BaseExecuteMsg::SendNft{token_id,..}=>token_id,
+                _=>return Err(StdError::generic_err("Unexpected NFT mutation")),
+            };
+            let id=token_id.parse::<u64>().map_err(|_|StdError::generic_err("Invalid token ID"))?;
+            let token=nft_contract().tokens.load(deps.storage,token_id)?;
+            freeze_owner(deps.storage,&snapshot,id,token.owner.as_str())?;
+        }
     }
     nft_contract()
         .execute(deps, env, info, msg)
@@ -962,6 +1002,7 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u
         .map_err(|err| StdError::generic_err(format!("CW721 mint: {err}")))?;
     PASS_METADATA.save(deps.storage, token_id, &metadata)?;
     let combo = combination_key(numbers)?;
+    if let Some(snapshot)=freeze_if_due(deps.storage,&config,env.block.time.seconds())?{freeze_combo(deps.storage,&snapshot,combo)?;}
     let count = COMBINATION_COUNTS.may_load(deps.storage, combo)?.unwrap_or_default();
     COMBINATION_COUNTS.save(deps.storage, combo, &count.checked_add(1)
         .ok_or_else(|| StdError::generic_err("Combination count overflow."))?)?;
@@ -1032,11 +1073,7 @@ fn execute_burn_pass(
     token_id: u64,
 ) -> StdResult<Response> {
     let mut config = CONFIG.load(deps.storage)?;
-    ensure_burn_open(env.block.time.seconds(), config.next_draw_at,
-        PENDING_DRAW.may_load(deps.storage)?.is_some())?;
-    if env.block.time.seconds() >= config.next_draw_at.saturating_sub(MINT_CLOSE_BEFORE_SECS) {
-        return Err(StdError::generic_err("Entry cutoff reached; settle the draw before burning."));
-    }
+    no_draw_funds(&info)?;
     let token = nft_contract().tokens.load(deps.storage, &token_id.to_string())?;
     if token.owner != info.sender {
         return Err(StdError::generic_err("Yalnizca Pass'in mevcut sahibi burn yapabilir."));
@@ -1047,11 +1084,18 @@ fn execute_burn_pass(
     }
 
     let terms = PASS_TERMS.load(deps.storage, token_id)?;
+    let combo=combination_key(PASS_METADATA.load(deps.storage,token_id)?.numbers)?;
+    if let Some(snapshot)=freeze_if_due(deps.storage,&config,env.block.time.seconds())?{
+        freeze_combo(deps.storage,&snapshot,combo)?;
+        if token_id<=snapshot.max_id{
+            freeze_owner(deps.storage,&snapshot,token_id,token.owner.as_str())?;
+            SNAPSHOT_BURNS.save(deps.storage,(snapshot.week,combo,token_id),&())?;
+        }
+    }
     nft_contract()
         .burn(deps.branch(), env.clone(), info.clone(), token_id.to_string())
         .map_err(|err| StdError::generic_err(format!("CW721 burn: {err}")))?;
     ACTIVE_TOKENS.remove(deps.storage, token_id);
-    let combo = combination_key(PASS_METADATA.load(deps.storage, token_id)?.numbers)?;
     MATCHING_NFTS.remove(deps.storage, (combo, token_id));
     let remaining = COMBINATION_COUNTS.load(deps.storage, combo)?.checked_sub(1)
         .ok_or_else(|| StdError::generic_err("Combination count underflow."))?;
@@ -1394,9 +1438,12 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     }
     let week = status.week;
     let pool = entropy_pool(deps.storage,week)?;
+    let snapshot=freeze_if_due(deps.storage,&config,env.block.time.seconds())?.ok_or_else(||StdError::generic_err("Missing cutoff snapshot"))?;
     config.next_draw_at = next_sunday_draw(config.next_draw_at)?;
-    if config.active_nft_count == 0 || pool.revealed == 0 {
+    if snapshot.active == 0 || pool.revealed == 0 {
         config.current_week = week;
+        advance_missed_schedule(&mut config,env.block.time.seconds())?;
+        DRAW_SNAPSHOT.remove(deps.storage);
         CONFIG.save(deps.storage,&config)?;
         return Ok(Response::new().add_attribute("action",if pool.revealed==0 {"skip_no_reveals"} else {"skip_no_entries"}).add_attribute("week",week.to_string()));
     }
@@ -1411,12 +1458,14 @@ fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
     Ok(Response::new().add_attribute("action","start_draw").add_attribute("week",week.to_string()).add_attribute("revealed",pool.revealed.to_string()).add_attribute("vdf_steps",vdf::STEPS.to_string()))
 }
 
-fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw) -> StdResult<()> {
+fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw, now:u64) -> StdResult<()> {
     let mut config = CONFIG.load(storage)?;
     if config.current_week.checked_add(1) != Some(draw.week) || draw.processed != draw.winner_count {
         return Err(StdError::generic_err("Incomplete or out-of-order settlement."));
     }
     config.current_week = draw.week;
+    advance_missed_schedule(&mut config,now)?;
+    DRAW_SNAPSHOT.remove(storage);
     CONFIG.save(storage, &config)?;
     NUMBER_DRAWS.save(storage, draw.week, draw)?;
     PAYOUT.remove(storage);
@@ -1439,7 +1488,12 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, outpu
     let pot = DRAW_POT.load(deps.storage)?;
     let numbers = sample_six(vdf::verify(challenge.seed.as_slice(), &output, &proof)?)?;
     let combo = combination_key(numbers)?;
-    let winner_count = COMBINATION_COUNTS.may_load(deps.storage, combo)?.unwrap_or_default();
+    let snapshot=DRAW_SNAPSHOT.load(deps.storage)?;
+    if snapshot.week!=pending.week{return Err(StdError::generic_err("Wrong snapshot week"));}
+    let winner_count = match SNAPSHOT_COUNT.may_load(deps.storage,combo)?{
+        Some((week,count)) if week==snapshot.week=>count,
+        _=>COMBINATION_COUNTS.may_load(deps.storage,combo)?.unwrap_or_default(),
+    };
     let (share, _) = split_jackpot(pot, winner_count)?;
     let mut draw = NumberDraw {
         week: pending.week, target_round: pending.target_round, numbers, pot_amp: pot,
@@ -1453,7 +1507,7 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, outpu
     if share.is_zero() {
         // No winners, or fewer micro-units than winning NFTs: all funds roll over.
         draw.processed = winner_count;
-        finish_number_draw(deps.storage, &draw)?;
+        finish_number_draw(deps.storage, &draw,env.block.time.seconds())?;
     } else { PAYOUT.save(deps.storage, &draw)?; }
     // Pay the first accepted proof submitter once. Invalid proofs, empty draws,
     // and subsequent payout batches cannot access this independently funded reserve.
@@ -1479,9 +1533,13 @@ fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
         return Err(StdError::generic_err("Invalid pending payout."));
     }
     let combo = combination_key(draw.numbers)?;
-    let start = draw.last_token_id.map(cw_storage_plus::Bound::exclusive);
-    let ids = MATCHING_NFTS.prefix(combo).keys(deps.storage, start, None, Order::Ascending)
+    let snapshot=DRAW_SNAPSHOT.load(deps.storage)?;
+    if snapshot.week!=draw.week{return Err(StdError::generic_err("Wrong payout snapshot"));}
+    let mut ids = MATCHING_NFTS.prefix(combo).keys(deps.storage, draw.last_token_id.map(cw_storage_plus::Bound::exclusive), Some(cw_storage_plus::Bound::inclusive(snapshot.max_id)), Order::Ascending)
         .take(PAYOUT_BATCH_SIZE).collect::<StdResult<Vec<u64>>>()?;
+    let removed=SNAPSHOT_BURNS.prefix((draw.week,combo)).keys(deps.storage,draw.last_token_id.map(cw_storage_plus::Bound::exclusive),Some(cw_storage_plus::Bound::inclusive(snapshot.max_id)),Order::Ascending)
+        .take(PAYOUT_BATCH_SIZE).collect::<StdResult<Vec<u64>>>()?;
+    ids.extend(removed);ids.sort_unstable();ids.dedup();ids.truncate(PAYOUT_BATCH_SIZE);
     let remaining = draw.winner_count.checked_sub(draw.processed)
         .ok_or_else(|| StdError::generic_err("Payout count underflow."))?;
     if ids.is_empty() || ids.len() as u64 > remaining || (ids.len() as u64) < remaining.min(PAYOUT_BATCH_SIZE as u64) {
@@ -1492,16 +1550,17 @@ fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
     let mut response = Response::new().add_attribute("action", "process_payouts");
     if balance.reserved_amp_luna > accounted { return Err(StdError::generic_err("Insufficient prize reserve.")); }
     for id in ids {
-        if ACTIVE_TOKENS.may_load(deps.storage, id)?.is_none()
-            || PASS_METADATA.load(deps.storage, id)?.numbers != draw.numbers {
+        if id>snapshot.max_id || PASS_METADATA.load(deps.storage, id)?.numbers != draw.numbers {
             return Err(StdError::generic_err("Invalid indexed winner."));
         }
-        // Ownership cannot change from the cutoff until the last batch.
-        let token = nft_contract().tokens.load(deps.storage, &id.to_string())?;
-        if token.owner != env.contract.address {
+        let owner=match SNAPSHOT_OWNER.may_load(deps.storage,id)?{
+            Some((week,owner)) if week==draw.week=>owner,
+            _=>nft_contract().tokens.load(deps.storage,&id.to_string())?.owner.to_string(),
+        };
+        if owner != env.contract.address.as_str() {
             accounted = accounted.checked_sub(draw.share_amp)?;
             draw.paid_amp = draw.paid_amp.checked_add(draw.share_amp)?;
-            let receipt = WinnerReceipt {week:draw.week,token_id:id,recipient:token.owner.to_string(),amount_amp:draw.share_amp,height:env.block.height,tx_index:env.transaction.as_ref().map(|t|t.index)};
+            let receipt = WinnerReceipt {week:draw.week,token_id:id,recipient:owner,amount_amp:draw.share_amp,height:env.block.height,tx_index:env.transaction.as_ref().map(|t|t.index)};
             WINNER_RECEIPTS.save(deps.storage,(draw.week,id),&receipt)?;
             response = response.add_message(amp_transfer(receipt.recipient.clone(), receipt.amount_amp)?)
                 .add_event(cosmwasm_std::Event::new("hunter_payout")
@@ -1519,7 +1578,7 @@ fn execute_process_payouts(deps: DepsMut, env: Env) -> StdResult<Response> {
     let response = response
         .add_attribute("processed", draw.processed.to_string())
         .add_attribute("paid_amp", draw.paid_amp.to_string());
-    if draw.processed == draw.winner_count { finish_number_draw(deps.storage, &draw)?; }
+    if draw.processed == draw.winner_count { finish_number_draw(deps.storage, &draw,env.block.time.seconds())?; }
     else { PAYOUT.save(deps.storage, &draw)?; }
     // Any failed CW20 transfer reverts the entire batch and the cursor.
     Ok(response)
@@ -2446,11 +2505,11 @@ mod fixed_sunday_schedule_tests {
             assert!(ensure_entries_open(draw - 7200, draw, false).is_err());
             assert!(ensure_entries_open(draw + 14399, next_sunday_draw(draw).unwrap(), false).is_err());
             assert!(ensure_entries_open(draw + 14400, next_sunday_draw(draw).unwrap(), false).is_ok());
-            assert!(ensure_entries_open(draw + 14400, next_sunday_draw(draw).unwrap(), true).is_err());
-            assert!(ensure_entries_open(draw + 14400, draw, false).is_err());
-            assert!(ensure_burn_open(draw - 1, draw, false).is_ok());
-            assert!(ensure_burn_open(draw, draw, false).is_err());
-            assert!(ensure_burn_open(draw + 1, next_sunday_draw(draw).unwrap(), true).is_err());
+            assert!(ensure_entries_open(draw + 14400, next_sunday_draw(draw).unwrap(), true).is_ok());
+            assert!(ensure_entries_open(draw + 14400, draw, false).is_ok());
+
+
+
         }
     }
 
