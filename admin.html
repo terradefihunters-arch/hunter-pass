@@ -9,10 +9,10 @@
 <p id="status" class="notice" role="status" aria-live="polite">Loading development configuration…</p>
 <dl><dt>Network</dt><dd>Phoenix-1</dd><dt>Contract</dt><dd id="contract">—</dd><dt>Connected wallet</dt><dd id="wallet">Not connected</dd><dt>Validator manager</dt><dd id="manager">—</dd><dt>Migration admin</dt><dd id="migration-admin">—</dd><dt>Code ID</dt><dd id="code-id">—</dd></dl>
 <button id="refresh" class="wide" disabled>Refresh on-chain data</button></section>
-<section class="panel"><h2>Validator management</h2><dl><dt>Current validator</dt><dd id="current-validator">—</dd><dt>Recorded bonded LUNA</dt><dd id="stake" class="big">—</dd><dt>Draw status</dt><dd id="draw">—</dd></dl>
-<label for="target">New validator operator address</label><input id="target" placeholder="terravaloper1…" autocomplete="off" spellcheck="false" disabled>
+<section class="panel"><h2>Validator management</h2><dl><dt>Three validators · equal target weights</dt><dd id="current-validator">—</dd><dt>Recorded bonded LUNA</dt><dd id="stake" class="big">—</dd><dt>Draw status</dt><dd id="draw">—</dd></dl>
+<label for="slot">Validator slot</label><select id="slot" disabled style="width:100%;padding:12px;margin:6px 0;background:#171b23;color:#fff;border:1px solid #4b5563;border-radius:8px"><option value="0">1 · ⅓</option><option value="1">2 · ⅓</option><option value="2">3 · ⅓</option></select><label for="target">New validator operator address</label><input id="target" placeholder="terravaloper1…" autocomplete="off" spellcheck="false" disabled>
 <button id="check-target" class="wide" disabled>Verify validator</button><p id="target-info" class="muted" role="status"></p>
-<label class="check"><input id="move-consent" type="checkbox" disabled><span>I understand the validator choice may affect rewards and slashing risk. The contract moves all eligible bonded stake; no funds are sent to a wallet.</span></label>
+<label class="check"><input id="move-consent" type="checkbox" disabled><span>I understand the validator choice may affect rewards and slashing risk. The contract moves only the selected validator slot's eligible stake; no funds are sent to a wallet.</span></label>
 <button id="move" class="primary wide" disabled>Change Validator</button><p class="muted">21-day cooldown between nonzero redelegations. Pending redemptions and the weekly draw are subject to contract rules.</p></section>
 <section class="panel"><h2>Permanent contract lock</h2><div class="row"><span>Chain-level migration permission</span><strong id="upgrade-status">Unknown</strong></div>
 <p>This page cannot migrate, upgrade, or unlock the contract. Production must be instantiated with no chain-level admin after independent review. If a migration admin exists, validator changes are blocked here. Immutable code cannot be repaired by migration.</p></section>
@@ -56,16 +56,16 @@ function updateControls(){
   const s=snapshot, mgr=!!owner&&!!s&&owner===s.manager;
   $("connect").disabled=busy;
   $("refresh").disabled=busy||!reader.configured();
-  $("target").disabled=busy||!s;
-  $("check-target").disabled=busy||!s||!validatorAddress($("target").value.trim())||$("target").value.trim()===s.validator;
+  $("slot").disabled=busy||!s; $("target").disabled=busy||!s;
+  $("check-target").disabled=busy||!s||!validatorAddress($("target").value.trim())||s.validators.includes($("target").value.trim());
   $("move-consent").disabled=busy||!mgr||!approved(s)||!candidate;
-  $("move").disabled=busy||!mgr||!approved(s)||!!s?.drawPending||!candidate||candidate.address!==$("target").value.trim()||!$("move-consent").checked;
+  $("move").disabled=busy||!mgr||!approved(s)||!!s?.drawPending||!candidate||candidate.address!==$("target").value.trim()||candidate.slot!==Number($("slot").value)||!$("move-consent").checked;
 }
 function clearConfirmations(){candidate=null;$("move-consent").checked=false;put("target-info","")}
 function render(s){
   put("contract",cfg.principal||"Not deployed / configured");put("wallet",owner||"Not connected");
   put("manager",s?.manager||"—");put("migration-admin",s?s.admin||"None (immutable)":"—");put("code-id",s?.codeId||"—");
-  put("current-validator",s?.validator||"—");put("stake",s?chain.units(s.stake)+" LUNA":"—");put("draw",s?(s.drawPending?"Pending — validator change blocked":"Not pending"):"—");
+  put("current-validator",s?s.validators.map((v,i)=>(i+1)+". "+v).join(" · "):"—");put("stake",s?chain.units(s.stake)+" LUNA":"—");put("draw",s?(s.drawPending?"Pending — validator change blocked":"Not pending"):"—");
   put("upgrade-status",s?(s.admin?"Enabled":"Permanently disabled"):"Unknown");
   $("upgrade-status").className=s?(s.admin?"warn":"ok"):"muted";
   updateControls();
@@ -79,9 +79,9 @@ async function read(){
   const code=(await get("/cosmwasm/wasm/v1/code/"+codeId)).code_info;
   const h=String(code?.data_hash||"");let checksum;
   if(/^[A-Fa-f0-9]{64}$/.test(h))checksum=h.toLowerCase();else{const raw=atob(h);assert(raw.length===32,"Missing code checksum");checksum=Array.from(raw,c=>c.charCodeAt(0).toString(16).padStart(2,"0")).join("")}
-  assert(chain.terraAddress(d.cfg.admin)&&validatorAddress(d.cfg.validator),"Invalid on-chain manager or validator");
+  assert(chain.terraAddress(d.cfg.admin)&&Array.isArray(d.cfg.validators)&&d.cfg.validators.length===3&&new Set(d.cfg.validators).size===3&&d.cfg.validators.every(validatorAddress)&&d.cfg.validator===d.cfg.validators[0],"Invalid on-chain manager or validator pool");
   const admin=info.admin||null;assert(!admin||chain.terraAddress(admin),"Invalid chain admin");
-  return {manager:d.cfg.admin,validator:d.cfg.validator,stake:String(d.cfg.total_staked_uluna),admin,codeId,checksum,drawPending:!!d.status.pending_draw||d.blockTime>=Number(d.status.next_draw_at)*1000};
+  return {manager:d.cfg.admin,validators:d.cfg.validators,stake:String(d.cfg.total_staked_uluna),admin,codeId,checksum,drawPending:!!d.status.pending_draw||d.blockTime>=(Number(d.status.next_draw_at)-7200)*1000};
 }
 async function refresh(){
   const id=++epoch;snapshot=null;clearConfirmations();render(null);
@@ -108,14 +108,14 @@ async function verifyTarget(address){
   return {address,name:String(v.description?.moniker||address),commission};
 }
 async function checkTarget(){
-  const address=$("target").value.trim(),id=epoch;candidate=null;$("move-consent").checked=false;updateControls();
-  try{assert(snapshot&&address!==snapshot.validator,"Already the current validator.");const v=await verifyTarget(address);
-    if(id!==epoch||address!==$("target").value.trim())return;
-    candidate=v;put("target-info",v.name+" · Active · Commission "+(v.commission*100).toFixed(2)+"%");
+  const address=$("target").value.trim(),id=epoch,slot=Number($("slot").value);candidate=null;$("move-consent").checked=false;updateControls();
+  try{assert(snapshot&&!snapshot.validators.includes(address)&&Number.isInteger(slot)&&slot>=0&&slot<3,"Invalid or duplicate validator.");const v=await verifyTarget(address);
+    if(id!==epoch||address!==$("target").value.trim()||slot!==Number($("slot").value))return;
+    candidate={...v,slot};put("target-info",v.name+" · Active · Commission "+(v.commission*100).toFixed(2)+"%");
   }catch(e){if(id===epoch&&address===$("target").value.trim())put("target-info",fmtError(e))}
   updateControls();
 }
-function same(a,b){return a&&b&&a.manager===b.manager&&a.validator===b.validator&&a.admin===b.admin&&a.codeId===b.codeId&&a.checksum===b.checksum}
+function same(a,b){return a&&b&&a.manager===b.manager&&JSON.stringify(a.validators)===JSON.stringify(b.validators)&&a.admin===b.admin&&a.codeId===b.codeId&&a.checksum===b.checksum}
 async function submit(){
   if(busy)return;updateControls();if($("move").disabled)return;
   const before=snapshot,account=owner,target=candidate;
@@ -123,9 +123,9 @@ async function submit(){
   try{
     const live=await read();assert(same(before,live)&&approved(live),"Contract changed; refresh and verify.");
     const k=window.keplr;assert(k&&(await k.getKey(cfg.chainId)).bech32Address===account,"Wallet account changed.");
-    assert(account===live.manager&&!live.admin&&!live.drawPending&&target&&target.address!==live.validator,"Validator change not permitted.");
+    assert(account===live.manager&&!live.admin&&!live.drawPending&&target&&!live.validators.includes(target.address)&&target.slot===Number($("slot").value),"Validator change not permitted.");
     const fresh=await verifyTarget(target.address);assert(fresh.commission===target.commission,"Validator commission changed; verify again.");
-    const message="Move all eligible bonded stake to "+target.address+"?\nNo funds will be sent to your wallet.";
+    const message="Move validator slot "+(target.slot+1)+" to "+target.address+"?\nNo funds will be sent to your wallet.";
     assert(window.confirm(message+"\n\nCode ID: "+live.codeId+"\nConfirm the transaction in Keplr."),"Cancelled.");
     const {openAdminSigner}=await import("./frontend/admin-signer.bundle.js");
     const signer=await k.getOfflineSignerAuto(cfg.chainId),accounts=await signer.getAccounts();
@@ -133,18 +133,18 @@ async function submit(){
     client=await openAdminSigner({rpc:RELEASE.rpc,signer,gasPrice:RELEASE.gasPrice});
     assert(await client.getChainId()===cfg.chainId,"RPC is on the wrong chain.");
     const ci=await client.getContract(cfg.principal),cd=await client.getCodeDetails(ci.codeId),sc=await client.queryContractSmart(cfg.principal,{get_config:{}});
-    assert(ci.codeId===live.codeId&&String(cd.checksum).toLowerCase()===RELEASE.checksum&&(ci.admin||null)===live.admin&&sc.admin===live.manager&&sc.validator===live.validator,"RPC/LCD deployment mismatch.");
+    assert(ci.codeId===live.codeId&&String(cd.checksum).toLowerCase()===RELEASE.checksum&&(ci.admin||null)===live.admin&&sc.admin===live.manager&&JSON.stringify(sc.validators)===JSON.stringify(live.validators),"RPC/LCD deployment mismatch.");
     assert((await k.getKey(cfg.chainId)).bech32Address===account,"Wallet changed.");
     result("Review the transaction in Keplr. Verify contract and operation before approving.");
     submitted=true;
-    const tx=await client.execute(account,cfg.principal,{update_validator:{new_validator:target.address}},"auto",undefined,[]);
+    const tx=await client.execute(account,cfg.principal,{update_validator_slot:{slot:target.slot,new_validator:target.address}},"auto",undefined,[]);
     assert(/^[A-Fa-f0-9]{64}$/.test(tx?.transactionHash||""),"Transaction hash unavailable.");
     result("Confirmed transaction: "+tx.transactionHash,"ok");
   }catch(e){result((submitted?"Transaction not confirmed by this page. Check chain history before retrying: ":"No transaction submitted: ")+fmtError(e),"error")}
   finally{if(client)client.disconnect();busy=false;await refresh()}
 }
 $("connect").onclick=connect;$("refresh").onclick=refresh;$("target").oninput=()=>{candidate=null;$("move-consent").checked=false;put("target-info","");updateControls()};
-$("check-target").onclick=checkTarget;$("move-consent").onchange=updateControls;
+$("slot").onchange=()=>{clearConfirmations();updateControls()};$("check-target").onclick=checkTarget;$("move-consent").onchange=updateControls;
 $("move").onclick=submit;
 window.addEventListener("keplr_keystorechange",()=>{owner=null;++epoch;clearConfirmations();render(snapshot);result("Wallet account changed. Reconnect before signing.")});
 render(null);refresh();
