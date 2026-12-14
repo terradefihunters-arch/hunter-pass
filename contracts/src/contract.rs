@@ -379,6 +379,7 @@ pub enum QueryMsg {
     GetRecentDraws { limit: Option<u32> },
     GetPayoutStatus {},
     GetRecentNumberDraws { limit: Option<u32> },
+    GetNumberDrawPage { start_before: Option<u64>, limit: Option<u32> },
     GetWinnerReceipts { week: u64, start_after: Option<u64>, limit: Option<u32> },
     GetDrawStatus {},
     GetVdfChallenge {},
@@ -1849,6 +1850,17 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
                 .map(|r| r.map(|(_, draw)| draw)).collect::<StdResult<Vec<_>>>()?;
             to_json_binary(&draws)
         }
+        QueryMsg::GetNumberDrawPage { start_before, limit } => {
+            let cap=limit.unwrap_or(10).clamp(1,25) as usize;
+            let mut draws=NUMBER_DRAWS.range(deps.storage,None,start_before.map(cw_storage_plus::Bound::exclusive),Order::Descending)
+                .take(cap+1).map(|r|r.map(|(_,v)|v)).collect::<StdResult<Vec<_>>>()?;
+            let has_more=draws.len()>cap;
+            if has_more {draws.pop();}
+            let next_cursor=if has_more {draws.last().map(|d|d.week)} else {None};
+            #[derive(Serialize)]
+            struct Page { draws:Vec<NumberDraw>, next_cursor:Option<u64> }
+            to_json_binary(&Page{draws,next_cursor})
+        },
         QueryMsg::GetWinnerReceipts { week, start_after, limit } => {
             let cap=limit.unwrap_or(10).clamp(1,25) as usize;
             let mut receipts=WINNER_RECEIPTS.prefix(week).range(deps.storage,start_after.map(cw_storage_plus::Bound::exclusive),None,Order::Ascending)
