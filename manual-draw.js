@@ -19,7 +19,20 @@ function mount(){
   const cfg=root.HunterChain.DEPLOYMENT;
   const status=msg=>{$("manual-draw-status").textContent=msg};
   const controls=["entropy-commit","entropy-reveal","manual-draw","proof-submit","manual-harvest","manual-convert","manual-unstake"];
-  let busy=false, live=null;
+  let busy=false, live=null, worker=null;
+  function compute(challenge){return new Promise((resolve,reject)=>{
+    worker=new Worker("./vdf-worker.js");
+    $("cancel-vdf").hidden=false;
+    const stop=()=>{worker?.terminate();worker=null;$("cancel-vdf").hidden=true;};
+    $("cancel-vdf").onclick=()=>{stop();reject(Error("Calculation cancelled; anyone can resume the same draw."))};
+    worker.onerror=()=>{stop();reject(Error("VDF worker failed; use the offline proof option."))};
+    worker.onmessage=e=>{if(e.data.progress!==undefined)status("Calculating VDF: "+e.data.progress+"% · keep this tab open.");
+      if(e.data.error){stop();reject(Error(e.data.error))}
+      if(e.data.result){stop();resolve(e.data.result)}
+    };
+    worker.postMessage(challenge);
+  })}
+
   const key=(week,who)=>"hunter-pass:entropy:"+cfg.chainId+":"+cfg.principal+":"+week+":"+who;
   function update(){
     const e=enabled(cfg)&&!busy;
@@ -28,19 +41,20 @@ function mount(){
     if(live){const t=live.now,s=live.state;
       $("entropy-commit").disabled=s.pending||t>=Number(s.commit_end);
       $("entropy-reveal").disabled=s.pending||t<Number(s.commit_end)||t>=Number(s.reveal_end);
-      $("manual-draw").disabled=!live.payout&&(s.pending||t<Number(s.reveal_end));
+      $("manual-draw").disabled=!live.payout&&!live.challenge&&t<Number(s.reveal_end);
       $("proof-submit").disabled=!live.challenge||!!live.payout;
     }
   }
   async function query(client){const q=msg=>client.queryContractSmart(cfg.principal,msg);
-    const [state,challenge,payout,block]=await Promise.all([q({get_randomness_status:{}}),q({get_vdf_challenge:{}}),q({get_payout_status:{}}),client.getBlock()]);
+    const [state,challenge,payout,block,bounty]=await Promise.all([q({get_randomness_status:{}}),q({get_vdf_challenge:{}}),q({get_payout_status:{}}),client.getBlock(),q({get_draw_bounty:{}})]);
     const now=Date.parse(block.header.time)/1000;assert(Number.isFinite(now),"Invalid chain time");
     const commit=Number(state.commit_end),reveal=Number(state.reveal_end);assert(Number.isSafeInteger(commit)&&reveal-commit===900,"Invalid reveal window");
-    return {state,challenge,payout,now};
+    return {state,challenge,payout,now,bounty};
   }
   function render(d){live=d;const s=d.state;
     $("entropy-phase").textContent="Week "+s.week+" · "+(s.pending?"VDF / payout pending":d.now<Number(s.commit_end)?"Commit open":d.now<Number(s.reveal_end)?"15-minute reveal window":"Ready to start or roll over");
     $("entropy-counts").textContent=s.committed+" committed · "+s.revealed+" revealed";
+    $("draw-bounty").textContent=root.HunterChain.units(d.bounty)+" LUNA available";
     $("entropy-deadline").textContent="Commit ends "+new Date(Number(s.commit_end)*1000).toISOString()+" · Reveal ends "+new Date(Number(s.reveal_end)*1000).toISOString();
     $("vdf-challenge").value=d.challenge?JSON.stringify(d.challenge,null,2):"";
     update();
@@ -60,6 +74,13 @@ function mount(){
       assert(!ci.admin&&ci.codeId===RELEASE.codeId&&String(code.checksum).toLowerCase()===RELEASE.checksum,"Unreviewed contract or migration admin present");
       let d=await query(client);render(d);const s=d.state;
       const backupKey=key(s.week,account);let msg,label;
+      async function send(message){
+        assert((await k.getKey(cfg.chainId)).bech32Address===account,"Wallet changed");
+        status("Approve in Keplr.");submitted=true;
+        const tx=await client.execute(account,cfg.principal,message,"auto",undefined,[]);
+        assert(/^[a-fA-F0-9]{64}$/.test(tx.transactionHash||""),"Transaction hash unavailable");
+        return tx;
+      }
       if(action==="refresh"){const stored=localStorage.getItem(backupKey);if(stored&&!$("entropy-salt").value)$("entropy-salt").value=stored;status("On-chain status refreshed.");return}
       if(action==="commit"){
         assert(!s.pending&&d.now<Number(s.commit_end),"Commit period closed");
@@ -80,8 +101,31 @@ function mount(){
         assert(prior&&String(prior.week)===String(s.week)&&!prior.revealed&&prior.commitment===b64(await commitment(cfg,s.week,account,secret)),"Number or backup salt does not match your commitment");
         msg={reveal_entropy:{secret:b64(secret)}};label="Reveal the contribution. It becomes public on-chain.";
       }else if(action==="start"){
-        if(d.payout){msg={process_payouts:{}};label="Process next payout batch";}
-        else{assert(!s.pending&&d.now>=Number(s.reveal_end),"Draw not ready");msg={start_draw:{}};label=Number(s.revealed)?"Freeze the revealed contributions and start VDF":"No reveals: roll over jackpot";}
+        assert(d.payout||d.challenge||(!s.pending&&d.now>=Number(s.reveal_end)),"Draw not ready");
+        assert(root.confirm("Complete this weekly draw? Calculation can take hours; network fees and wallet approvals are required."),"Cancelled");
+        const week=String(s.week);
+        if(!d.payout&&!d.challenge){
+          await send({start_draw:{}});d=await query(client);render(d);
+          if(String(d.state.week)!==week){status("No eligible draw; jackpot rolled over.");$("chain-refresh").click();return}
+        }
+        if(!d.payout&&d.challenge){
+          const p=await compute(d.challenge);
+          $("vdf-proof").value=JSON.stringify(p);
+          // The same challenge must still be pending; do not settle another week.
+          d=await query(client);
+          if(String(d.state.week)!==week){status("Already completed by another participant.");return}
+          if(!d.payout){
+            assert(d.challenge&&d.challenge.seed===p.seed&&String(d.challenge.week)===week,"Challenge changed");
+            await send({resolve_draw:{output:p.output,proof:p.proof}});
+            d=await query(client);render(d);
+          }
+        }
+        // Bounded loop; a later click can resume any remaining payout batches.
+        for(let i=0;i<10&&d.payout&&String(d.state.week)===week;i++){
+          await send({process_payouts:{}});d=await query(client);render(d);
+        }
+        status(d.payout?"More payouts remain. Click Complete Draw again.":"Draw completed. Check the result on-chain.");
+        $("chain-refresh").click();return;
       }else if(action==="proof"){
         assert(d.challenge&&!d.payout,"No pending VDF proof");
         const p=JSON.parse($("vdf-proof").value);
@@ -95,9 +139,9 @@ function mount(){
       assert((await k.getKey(cfg.chainId)).bech32Address===account,"Wallet changed");
       assert(root.confirm(label+"\nNetwork gas is paid by your wallet. No funds are attached."),"Cancelled");
       status("Review and approve in Keplr.");submitted=true;
-      const tx=await client.execute(account,cfg.principal,msg,"auto",undefined,[]);
+      const tx=await send(msg);
       assert(/^[a-fA-F0-9]{64}$/.test(tx.transactionHash||""),"Transaction hash unavailable");
-      $("entropy-number").value="";status("Confirmed: "+tx.transactionHash);
+      if(action==="commit"||action==="reveal")$("entropy-number").value="";status("Confirmed: "+tx.transactionHash);
       render(await query(client));$("chain-refresh").click();
     }catch(e){status((submitted?"Check chain before retrying: ":"Not submitted: ")+String(e?.message||e).slice(0,300))}
     finally{if(client)client.disconnect();busy=false;update()}
@@ -108,7 +152,7 @@ function mount(){
   for(const [id,a] of [["entropy-commit","commit"],["entropy-reveal","reveal"],["manual-draw","start"],["proof-submit","proof"],["manual-harvest","harvest"],["manual-convert","convert"],["manual-unstake","unstake"]])$(id).onclick=()=>run(a);
   $("entropy-refresh").disabled=!enabled(cfg);
   update();
-  if(!enabled(cfg))status("Development preview. Wallet transactions remain disabled until reviewed deployment.");
+  if(!enabled(cfg))status("Preview · transactions disabled.");
 }
 root.HunterManualDraw=Object.freeze({mount,secretFor,commitment});
 })(window);
