@@ -127,7 +127,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     clock={blockTime:d.blockTime,observedAt:win.performance.now(),next:smallUint(d.status.next_draw_at),pending:!!d.status.pending_draw};tick();
     const last=d.history[0];balls($("winning"),last?last.numbers:Array(6).fill("–"));
     set("drawweek",last?"Week "+last.week:"");set("outcome",last?last.winner_count+" matching NFT(s)":"");
-    set("payout-status",d.payout?"Automatic payouts: "+d.payout.processed+" / "+d.payout.winner_count:d.status.pending_draw?"Awaiting experimental VDF proof":"");
+    set("payout-status",d.payout?"Payout batches: "+d.payout.processed+" / "+d.payout.winner_count:d.status.pending_draw?"Awaiting commit-reveal VDF proof":"");
     const rows=d.history.map(draw=>{const tr=node("tr");for(const v of [draw.week,draw.numbers.join(" · "),draw.winner_count,units(draw.share_amp),units(uint(draw.pot_amp)-uint(draw.paid_amp)),draw.target_round])tr.append(node("td",v));return tr});
     if(!rows.length){const tr=node("tr"),td=node("td","No settled draws","muted");td.colSpan=6;tr.append(td);rows.push(tr)}
     $("history").replaceChildren(...rows);set("chain-status","Phoenix-1 · On-chain read-only · "+new Date(d.blockTime).toISOString().slice(11,19)+" UTC");
