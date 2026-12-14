@@ -1,0 +1,82 @@
+name: Publish Hunter Pass website
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.html'
+      - 'admin.html'
+      - 'chain-read.js'
+      - 'manual-draw.js'
+      - 'vdf-worker.js'
+      - 'frontend/**'
+      - 'test/index.html'
+      - '.github/workflows/publish-site.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hunter-pass-pages
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate static website
+        run: |
+          set -euo pipefail
+          node --check chain-read.js
+          node --check manual-draw.js
+          node --check vdf-worker.js
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          class Site(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.ids=set()
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if "id" in a:
+                      assert a["id"] not in self.ids, "Duplicate HTML id: "+a["id"]
+                      self.ids.add(a["id"])
+          site=Site()
+          site.feed(Path("index.html").read_text())
+          assert {"history","weekly-results","more-draws","contract-address","contract-code-id","contract-checksum","contract-admin","contract-validator","contract-fee","contract-amp","active-nfts","stake","jackpot","entropy-copy","entropy-paste","passes"} <= site.ids
+          assert Path("index.html").read_text().index('id="weekly-results"') > Path("index.html").read_text().index('id="contract-title"')
+          PY
+      - name: Package only public website assets
+        run: |
+          mkdir -p public/frontend public/test
+          cp index.html admin.html chain-read.js manual-draw.js vdf-worker.js public/
+          cp test/index.html public/test/
+          cp frontend/admin-signer.mjs frontend/transactions.mjs public/frontend/
+          if [ -f frontend/admin-signer.bundle.js ]; then cp frontend/admin-signer.bundle.js public/frontend/; fi
+          touch public/.nojekyll
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hunter-pass-website
+          path: public/
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public/
+  deploy:
+    needs: package
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - name: Deploy static site
+        id: deployment
+        uses: actions/deploy-pages@v4
