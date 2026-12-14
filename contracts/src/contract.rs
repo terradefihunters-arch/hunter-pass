@@ -32,7 +32,6 @@ const REPLY_REWARD_WITHDRAW_ID: u64 = 7;
 const REPLY_STAKING_MUTATION_ID: u64 = 8;
 const REPLY_ERIS_BOND_ID: u64 = 9;
 const REPLY_ERIS_FORWARD_ID: u64 = 10;
-const REPLY_POOL_ACTION_ID: u64 = 11;
 // Published Phoenix-1 Eris addresses from erisprotocol/contracts-terra README.
 // Live chain identity and deployment are not verified yet. Local mocks use
 // the identical addresses; production funding stays disabled.
@@ -186,9 +185,7 @@ fn pool_seed(env: &Env, pool: &EntropyPool) -> [u8;32] {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
     pub admin: String,
-    // Legacy primary display field; validators is the authoritative pool.
     pub validator: String,
-    pub validators: Vec<String>,
     pub denom: String,
     pub nft_name: String,
     pub nft_symbol: String,
@@ -293,10 +290,8 @@ pub struct PassTerms {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InstantiateMsg {
     pub admin: Option<String>,
-    /// Legacy first validator, must match validators[0] if supplied.
+    /// Terra validator adresi (terravaloper1...)
     pub validator: String,
-    /// Exactly three distinct validators required for Phoenix production.
-    pub validators: Option<[String; 3]>,
     pub denom: Option<String>,
     pub nft_name: Option<String>,
     pub nft_symbol: Option<String>,
@@ -342,7 +337,6 @@ pub enum ExecuteMsg {
     VerifyImmutableDeployment {},
     // The sole privileged operation: move the entire actual bonded stake.
     UpdateValidator { new_validator: String },
-    UpdateValidatorSlot { slot: u8, new_validator: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -416,7 +410,7 @@ pub struct DrawsResponse {
 pub const CONFIG: Item<Config> = Item::new("config");
 // Storage layout marker for auditing; migration is permanently rejected.
 const STORAGE_LAYOUT: Item<u32> = Item::new("principal_storage_layout");
-const LAYOUT_VERSION: u32 = 3;
+const LAYOUT_VERSION: u32 = 2;
 const OWNER_EXITS: Map<(&str, u64), ()> = Map::new("owner_unclaimed_exits");
 const ACCOUNTED_AMP: Item<Uint128> = Item::new("single_contract_jackpot");
 const PROTOCOL_FEE_RECIPIENT: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
@@ -671,16 +665,6 @@ pub fn instantiate(
         verified_validator(deps.as_ref(), &msg.validator)?
     } else { deps.api.addr_validate(&msg.validator)?.to_string() };
 
-    let validators = match msg.validators {
-        Some(addrs) => {
-            if addrs[0] != validator || addrs[0] == addrs[1] || addrs[0] == addrs[2] || addrs[1] == addrs[2] {
-                return Err(StdError::generic_err("Select three distinct validators; validator must equal the first."));
-            }
-            addrs.iter().map(|a| verified_validator(deps.as_ref(), a)).collect::<StdResult<Vec<_>>>()?
-        },
-        None if env.block.chain_id != "phoenix-1" => vec![validator.clone()],
-        None => return Err(StdError::generic_err("Phoenix requires three validators.")),
-    };
     let entry_deposit = msg
         .entry_deposit_uluna
         .unwrap_or_else(|| Uint128::new(DEFAULT_ENTRY_DEPOSIT_ULUNA));
@@ -701,7 +685,6 @@ pub fn instantiate(
     let config = Config {
         admin: admin.clone(),
         validator: validator.clone(),
-        validators,
         denom: msg.denom.unwrap_or_else(|| "uluna".to_string()),
         nft_name: msg.nft_name.unwrap_or_else(|| "Hunter Pass".to_string()),
         nft_symbol: msg.nft_symbol.unwrap_or_else(|| "HPASS".to_string()),
@@ -843,8 +826,6 @@ pub fn execute(
         },
         ExecuteMsg::UpdateValidator { new_validator } =>
             execute_update_validator(deps, env, info, new_validator),
-        ExecuteMsg::UpdateValidatorSlot { slot, new_validator } =>
-            execute_update_validator_slot(deps, env, info, slot, new_validator),
     }
 }
 
@@ -854,7 +835,7 @@ fn harvest_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
     if !info.funds.is_empty() { return Err(StdError::generic_err("Harvest accepts no funds.")); }
     let cfg = CONFIG.load(deps.storage)?;
     if cfg.denom != "uluna" { return Err(StdError::generic_err("Expected uluna.")); }
-    if cfg.validators.len() == 3 { start_pool_flow(deps, &env, &cfg, vec![]) } else { start_reward_flow(deps, &env, &cfg, None, None) }
+    start_reward_flow(deps, &env, &cfg, None, None)
 }
 
 /// Convert only previously verified staking rewards. The bank must cover
@@ -988,10 +969,9 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u
     });
     // Explicit withdraw before changing delegation captures automatic rewards
     // that Cosmos distribution would otherwise silently credit to the contract.
-    let response = if config.validators.len() == 3 {
-        let actions = pool_deposit(&config, deposit_amount)?;
-        start_pool_flow(deps, &env, &config, actions)?
-    } else { start_reward_flow(deps, &env, &config, Some((delegate_msg, deposit_amount)), None)? };
+    let response = start_reward_flow(
+        deps, &env, &config, Some((delegate_msg, deposit_amount)), None,
+    )?;
     Ok(response
         .add_attribute("action", "mint_pass")
         .add_attribute("owner", sender)
@@ -1017,10 +997,7 @@ fn execute_donate_and_stake(deps: DepsMut, env: Env, info: MessageInfo) -> StdRe
         validator: config.validator.clone(),
         amount: Coin { denom: config.denom.clone(), amount },
     });
-    let response = if config.validators.len() == 3 {
-        let actions = pool_deposit(&config, amount)?;
-        start_pool_flow(deps, &env, &config, actions)?
-    } else { start_reward_flow(deps, &env, &config, Some((delegate, amount)), None)? };
+    let response = start_reward_flow(deps, &env, &config, Some((delegate, amount)), None)?;
     Ok(response.add_attribute("action", "donate_and_stake")
         .add_attribute("donor", info.sender.to_string())
         .add_attribute("donated_uluna", amount.to_string()))
@@ -1118,62 +1095,6 @@ fn execute_burn_pass(
 /// Separates proven staking rewards from all other LUNA in the contract bank.
 /// The explicit withdrawal is handled first, then a Delegate/Undelegate submessage
 /// is reconciled in its own reply (including its automatic distribution hook).
-// Three-validator path: execute each withdrawal/staking mutation atomically,
-// tracking only its own verified bank delta. No user supplied messages.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-struct PoolAction { msg: CosmosMsg, spend: Uint128 }
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-struct PoolFlow { before: Uint128, spend: Uint128, remaining: Vec<PoolAction> }
-const POOL_FLOW: Item<PoolFlow> = Item::new("pool_flow_v3");
-fn split_share(total: Uint128, slot: usize) -> Uint128 {
-    let n=total.u128();
-    Uint128::new(n/3 + if (slot as u128)<n%3 {1} else {0})
-}
-fn pool_deposit(cfg: &Config, amount: Uint128) -> StdResult<Vec<PoolAction>> {
-    let before=cfg.total_staked_uluna.checked_sub(amount)?;
-    let mut actions=vec![];
-    for (i, validator) in cfg.validators.iter().enumerate() {
-        let part=split_share(cfg.total_staked_uluna,i).checked_sub(split_share(before,i))?;
-        if !part.is_zero() { actions.push(PoolAction { msg: CosmosMsg::Staking(StakingMsg::Delegate {validator:validator.clone(),amount:Coin{denom:cfg.denom.clone(),amount:part}}),spend:part }); }
-    }
-    Ok(actions)
-}
-fn pool_exit(deps: Deps, env: &Env, cfg: &Config, amount: Uint128) -> StdResult<Vec<PoolAction>> {
-    let mut amounts=vec![];
-    let mut total=Uint128::zero();
-    for validator in &cfg.validators {
-        let d=deps.querier.query_delegation(&env.contract.address,validator)?;
-        let part=match d { Some(d) if d.amount.denom==cfg.denom => d.amount.amount, Some(_) => return Err(StdError::generic_err("Unexpected delegation denom")), None=>Uint128::zero() };
-        total=total.checked_add(part)?;amounts.push(part);
-    }
-    if total<amount || total.is_zero() {return Err(StdError::generic_err("Insufficient actual delegated principal."));}
-    // Allocate across actual balances, not nominal balances, to tolerate uneven slashing.
-    let mut shares=amounts.iter().map(|x| amount.multiply_ratio(*x,total)).collect::<Vec<_>>();
-    let allocated=shares.iter().try_fold(Uint128::zero(),|a,b|a.checked_add(*b))?;
-    let mut left=amount.checked_sub(allocated)?;
-    for i in 0..shares.len() {let more=left.min(amounts[i].checked_sub(shares[i])?);shares[i]=shares[i].checked_add(more)?;left=left.checked_sub(more)?;}
-    if !left.is_zero() {return Err(StdError::generic_err("Unallocated exit amount"));}
-    Ok(cfg.validators.iter().zip(shares).filter(|(_,a)|!a.is_zero()).map(|(v,a)|PoolAction{msg:CosmosMsg::Staking(StakingMsg::Undelegate{validator:v.clone(),amount:Coin{denom:cfg.denom.clone(),amount:a}}),spend:Uint128::zero()}).collect())
-}
-fn next_pool_action(storage: &mut dyn cosmwasm_std::Storage, balance: Uint128, mut actions: Vec<PoolAction>) -> StdResult<Response> {
-    if actions.is_empty() {POOL_FLOW.remove(storage);return Ok(Response::new());}
-    let first=actions.remove(0);
-    POOL_FLOW.save(storage,&PoolFlow{before:balance,spend:first.spend,remaining:actions})?;
-    Ok(Response::new().add_submessage(SubMsg::reply_on_success(first.msg,REPLY_POOL_ACTION_ID)))
-}
-fn start_pool_flow(deps: DepsMut, env: &Env, cfg: &Config, mutations: Vec<PoolAction>) -> StdResult<Response> {
-    if POOL_FLOW.may_load(deps.storage)?.is_some() {return Err(StdError::generic_err("Pool action already active."));}
-    let mut actions=vec![];
-    for validator in &cfg.validators {
-        let d=deps.querier.query_delegation(&env.contract.address,validator)?;
-        if d.as_ref().map(|d|d.accumulated_rewards.iter().any(|c|c.denom==cfg.denom&&!c.amount.is_zero())).unwrap_or(false) {
-            actions.push(PoolAction{msg:CosmosMsg::Distribution(DistributionMsg::WithdrawDelegatorReward{validator:validator.clone()}),spend:Uint128::zero()});
-        }
-    }
-    actions.extend(mutations);
-    let balance=deps.querier.query_balance(&env.contract.address,&cfg.denom)?.amount;
-    next_pool_action(deps.storage,balance,actions)
-}
 fn start_reward_flow(
     deps: DepsMut,
     env: &Env,
@@ -1350,10 +1271,6 @@ fn execute_process_due_unstakes(
 
     let config = CONFIG.load(deps.storage)?;
     let response = match msg {
-        Some(_) if config.validators.len()==3 => {
-            let actions=pool_exit(deps.as_ref(),&env,&config,amount)?;
-            start_pool_flow(deps,&env,&config,actions)?
-        },
         Some(msg) => start_reward_flow(deps, &env, &config, Some((msg, Uint128::zero())), None)?,
         None => Response::new(),
     };
@@ -1662,13 +1579,6 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
         .query_balance(&env.contract.address, &config.denom)?.amount;
 
     match msg.id {
-        REPLY_POOL_ACTION_ID => {
-            let ctx=POOL_FLOW.load(deps.storage)?;
-            let delta=current_balance.checked_add(ctx.spend)?.checked_sub(ctx.before)
-                .map_err(|_|StdError::generic_err("Unexpected pool balance loss"))?;
-            record_reward_delta(deps.storage,delta)?;
-            Ok(next_pool_action(deps.storage,current_balance,ctx.remaining)?.add_attribute("pool_reward_uluna",delta.to_string()))
-        },
         REPLY_REWARD_WITHDRAW_ID => {
             let context = REWARD_WITHDRAWAL.load(deps.storage)?;
             let earned = current_balance.checked_sub(context.balance_before_uluna)
@@ -1780,12 +1690,11 @@ fn execute_update_validator(
     if info.sender.as_str() != old.admin {
         return Err(StdError::generic_err("Unauthorized validator update."));
     }
-    if old.validators.len()!=1 {return Err(StdError::generic_err("Use update_validator_slot for three-validator pools."));}
     if new_validator == old.validator {
         return Err(StdError::generic_err("Validator is already selected."));
     }
     let target = verified_validator(deps.as_ref(), &new_validator)?;
-    if PENDING_DRAW.may_load(deps.storage)?.is_some() || env.block.time.seconds() >= old.next_draw_at {
+    if PENDING_DRAW.may_load(deps.storage)?.is_some() || env.block.time.seconds() >= old.next_draw_at.saturating_sub(MINT_CLOSE_BEFORE_SECS) {
         return Err(StdError::generic_err("Finish the scheduled draw before changing validator."));
     }
     let delegations = deps.querier.query_all_delegations(env.contract.address.clone())?;
@@ -1796,7 +1705,6 @@ fn execute_update_validator(
     let actual = delegation.as_ref().map(|d| d.amount.amount).unwrap_or_default();
     let mut updated = old.clone();
     updated.validator = target.clone();
-    updated.validators = vec![target.clone()];
     if actual.is_zero() {
         if !old.total_staked_uluna.is_zero() {
             return Err(StdError::generic_err("Missing bonded principal; validator change blocked."));
@@ -1830,36 +1738,6 @@ fn execute_update_validator(
         .add_attribute("new_validator", target)
         .add_attribute("redelegated_uluna", actual.to_string())
         .add_attribute("nominal_bonded_uluna", old.total_staked_uluna.to_string()))
-}
-
-// The manager can replace exactly one of the three slots, moving only that
-// slot's actual bonded amount to a distinct verified validator.
-fn execute_update_validator_slot(deps: DepsMut, env: Env, info: MessageInfo, slot: u8, new_validator: String) -> StdResult<Response> {
-    no_draw_funds(&info)?;
-    let old=CONFIG.load(deps.storage)?;
-    if info.sender.as_str()!=old.admin {return Err(StdError::generic_err("Unauthorized validator update."));}
-    if old.validators.len()!=3 || slot>=3 || old.validators.contains(&new_validator) {return Err(StdError::generic_err("Invalid or duplicate validator slot."));}
-    let target=verified_validator(deps.as_ref(),&new_validator)?;
-    let now=env.block.time.seconds();
-    if PENDING_DRAW.may_load(deps.storage)?.is_some() || now>=old.next_draw_at.saturating_sub(MINT_CLOSE_BEFORE_SECS) {return Err(StdError::generic_err("Finish draw before changing validator."));}
-    let source=old.validators[slot as usize].clone();
-    let all=deps.querier.query_all_delegations(&env.contract.address)?;
-    if all.iter().any(|d|!old.validators.contains(&d.validator)&&!d.amount.amount.is_zero()) {return Err(StdError::generic_err("Unexpected delegation outside configured pool."));}
-    let d=deps.querier.query_delegation(&env.contract.address,&source)?;
-    let actual=d.as_ref().map(|d|d.amount.amount).unwrap_or_default();
-    let mut updated=old.clone();
-    updated.validators[slot as usize]=target.clone();
-    updated.validator=updated.validators[0].clone();
-    let mut actions=vec![];
-    if !actual.is_zero() {
-        let d=d.ok_or_else(||StdError::generic_err("Missing delegation"))?;
-        if d.amount.denom!=old.denom||d.can_redelegate.denom!=old.denom||d.can_redelegate.amount<actual {return Err(StdError::generic_err("Slot not eligible for full redelegation."));}
-        if LAST_REDELEGATION_AT.may_load(deps.storage)?.map(|t|now<t.saturating_add(TERRA_UNBONDING_SECS)).unwrap_or(false) {return Err(StdError::generic_err("Wait 21 days between nonzero redelegations."));}
-        LAST_REDELEGATION_AT.save(deps.storage,&now)?;
-        actions.push(PoolAction{msg:CosmosMsg::Staking(StakingMsg::Redelegate{src_validator:source.clone(),dst_validator:target.clone(),amount:Coin{denom:old.denom.clone(),amount:actual}}),spend:Uint128::zero()});
-    }
-    CONFIG.save(deps.storage,&updated)?;
-    Ok(start_pool_flow(deps,&env,&old,actions)?.add_attribute("action","update_validator_slot").add_attribute("slot",slot.to_string()).add_attribute("old_validator",source).add_attribute("new_validator",target))
 }
 
 /// Deliberately reject migrations. Crucially, the chain-level admin must
@@ -2046,7 +1924,7 @@ mod tests {
         let mut deps = mock_dependencies();
         let env = mock_env();
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
-            admin: None, validator: VALIDATOR_1.to_string(), validators: None, denom: None,
+            admin: None, validator: VALIDATOR_1.to_string(), denom: None,
             nft_name: None, nft_symbol: None, base_token_uri: None,
             entry_deposit_uluna: None, exit_return_uluna: None,
             extra_stake_secs: None, unbonding_secs: None,
@@ -2083,7 +1961,7 @@ mod tests {
             mock_info("admin", &[]),
             InstantiateMsg {
                 admin: None,
-                validator: VALIDATOR_1.to_string(), validators: None,
+                validator: VALIDATOR_1.to_string(),
                 denom: None,
                 nft_name: None,
                 nft_symbol: None,
@@ -2194,7 +2072,7 @@ mod added_security_tests {
             mock_info("admin", &[]),
             InstantiateMsg {
                 admin: None,
-                validator: VALIDATOR.to_string(), validators: None,
+                validator: VALIDATOR.to_string(),
                 denom: None,
                 nft_name: None,
                 nft_symbol: None,
@@ -2533,7 +2411,7 @@ mod fixed_sunday_schedule_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(DRAW - 7201);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
-            admin: None, validator: "validator".to_string(), validators: None, denom: None, nft_name: None,
+            admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
             exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
         }).unwrap();
@@ -2573,7 +2451,7 @@ mod immutable_number_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1_700_000_000);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
-            admin: None, validator: "validator".to_string(), validators: None, denom: None, nft_name: None,
+            admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
             exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
         }).unwrap();
@@ -2683,7 +2561,7 @@ mod immutable_admin_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1798999200 - 7201);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
-            admin: None, validator: "validator".into(), validators: None, denom: None, nft_name: None,
+            admin: None, validator: "validator".into(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
             exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
         }).unwrap();
@@ -2752,7 +2630,7 @@ mod commit_reveal_tests {
         let cutoff=scheduled-MINT_CLOSE_BEFORE_SECS;
         env.block.time=Timestamp::from_seconds(cutoff-1);
         instantiate(deps.as_mut(),env.clone(),mock_info("admin",&[]),InstantiateMsg{
-            admin:None,validator:"validator".into(), validators: None,denom:None,nft_name:None,nft_symbol:None,
+            admin:None,validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
             base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None
         }).unwrap();
         let secret=Binary::from(vec![42u8;64]);
