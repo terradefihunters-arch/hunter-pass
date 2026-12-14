@@ -1,0 +1,29 @@
+[package]
+name = "hunter-pass-gas-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+meter = ["dep:cosmwasm-vm"]
+
+[dependencies]
+cosmwasm-std = "=1.5.11"
+sha2 = "=0.10.9"
+serde = { version = "1.0", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cosmwasm-vm = { version = "=1.5.11", optional = true }
+
+[[bin]]
+name = "meter"
+required-features = ["meter"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
