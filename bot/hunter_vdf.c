@@ -14,9 +14,15 @@
 #define MODULUS "25195908475657893494027183240048398571429282126204032027777137836043662020707595556264018525880784406918290641249515082189298559149176184502808489120072844992687392807287776735971418347270261896375014971824691165077613379859095700097330459748808428401797429100642458691817195118746121515172654632282216869987549182433637259085141865462043576798423387184774447920739934236584823824281198163815010674810451660377306056201619676256133844143603833904414952634432190114657544454178424020924616515723350778707749817125772467962926386356373289912154831438167899885040445364023527381951378636564391212010397122822120720357"
 static void check(int ok) { if (!ok) { fputs("VDF computation failed\n",stderr); exit(1); } }
 static void square(BIGNUM *out, const BIGNUM *in, uint64_t count, BN_MONT_CTX *mont, BN_CTX *ctx) {
-    check(BN_to_montgomery(out,in,mont,ctx));
-    for (uint64_t i=0;i<count;i++) check(BN_mod_mul_montgomery(out,out,out,mont,ctx));
-    check(BN_from_montgomery(out,out,mont,ctx));
+    // Keep Montgomery input/output distinct across OpenSSL implementations.
+    BN_CTX_start(ctx);
+    BIGNUM *a=BN_CTX_get(ctx), *b=BN_CTX_get(ctx);
+    check(a && b);check(BN_to_montgomery(a,in,mont,ctx));
+    for (uint64_t i=0;i<count;i++) {
+        check(BN_mod_mul_montgomery(b,a,a,mont,ctx));
+        BIGNUM *swap=a;a=b;b=swap;
+    }
+    check(BN_from_montgomery(out,a,mont,ctx));BN_CTX_end(ctx);
 }
 static void print_bn(const BIGNUM *b) {
     unsigned char bytes[WIDTH]; check(BN_bn2binpad(b,bytes,WIDTH)==WIDTH);
@@ -49,8 +55,8 @@ int main(int argc,char **argv) {
     square(v,x,t/2,mont,ctx);square(y,v,t/2,mont,ctx);print_bn(y);
     while(t>1) {
         print_bn(v);challenge(r,n,x,y,v,t);
-        check(BN_mod_exp(tmp,x,r,n,ctx));check(BN_mod_mul(x,tmp,v,n,ctx));
-        check(BN_mod_exp(tmp,v,r,n,ctx));check(BN_mod_mul(y,tmp,y,n,ctx));
+        check(BN_mod_exp(tmp,x,r,n,ctx));check(BN_mod_mul(g,tmp,v,n,ctx));check(BN_copy(x,g)!=NULL);
+        check(BN_mod_exp(tmp,v,r,n,ctx));check(BN_mod_mul(g,tmp,y,n,ctx));check(BN_copy(y,g)!=NULL);
         t/=2;if(t>1) square(v,x,t/2,mont,ctx);
     }
     check(BN_mod_sqr(tmp,x,n,ctx) && BN_cmp(tmp,y)==0);
