@@ -257,7 +257,7 @@ fn validator_only_manager_moves_bonded_pool_without_touching_exits_or_wallets() 
     assert_eq!(config(&app),before);
     assert_eq!(staked(&app,"validator"),Uint128::new(210_000_000));
     app.execute_contract(admin.clone(),p.clone(),&move_msg,&[]).unwrap();
-    let mut expected=before;expected.validator="validatornext".into();
+    let mut expected=before;expected.validator="validatornext".into();expected.validators=vec!["validatornext".into()];
     assert_eq!(config(&app),expected);
     assert_eq!(staked(&app,"validator"),Uint128::zero());
     assert_eq!(staked(&app,"validatornext"),Uint128::new(210_000_000));
@@ -287,4 +287,57 @@ fn validator_only_manager_moves_bonded_pool_without_touching_exits_or_wallets() 
     assert_eq!(config(&app).pending_claim_uluna,Uint128::zero());
     assert_eq!(config(&app).permanent_pool_uluna,Uint128::new(30_000_000));
     assert_eq!(app.wrap().query_balance(admin,"uluna").unwrap().amount,admin_before);
+}
+
+#[test]
+fn three_validator_pool_split_harvest_exit_and_replace_slot() {
+    let admin=Addr::unchecked("admin");
+    let alice=Addr::unchecked("alice");
+    let keeper=Addr::unchecked("keeper");
+    let start=DRAW-6*DAY_SECS;
+    let mut app=AppBuilder::new().build(|router,api,storage|{
+        let mut block=cosmwasm_std::testing::mock_env().block;
+        block.time=Timestamp::from_seconds(start);
+        block.chain_id="hunter-pass-local".into();
+        router.staking.setup(storage,StakingInfo{bonded_denom:"uluna".into(),unbonding_time:TERRA_UNBONDING_SECS,apr:Decimal::percent(15)}).unwrap();
+        for address in ["validator","validatornext","validatorthird","validatorfourth"] {
+            router.staking.add_validator(api,storage,&block,Validator{address:address.into(),commission:Decimal::zero(),max_commission:Decimal::one(),max_change_rate:Decimal::one()}).unwrap();
+        }
+        for owner in [&admin,&alice,&keeper] { router.bank.init_balance(storage,owner,coins(2_000_000_000,"uluna")).unwrap(); }
+    });
+    app.update_block(|b|{b.chain_id="hunter-pass-local".into();b.time=Timestamp::from_seconds(start);});
+    let code=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_reply(reply).with_migrate(migrate)));
+    let msg=InstantiateMsg{admin:Some(admin.to_string()),validator:"validator".into(),validators:Some(["validator".into(),"validatornext".into(),"validatorthird".into()]),denom:None,nft_name:None,nft_symbol:None,base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None};
+    let mut invalid=msg.clone();invalid.validators=Some(["validator".into(),"validator".into(),"validatorthird".into()]);
+    assert!(app.instantiate_contract(code,admin.clone(),&invalid,&[],"duplicate",None).is_err());
+    let p=app.instantiate_contract(code,admin.clone(),&msg,&[],"three-pool",None).unwrap();
+    let staked=|app:&cw_multi_test::App,v:&str|app.wrap().query_delegation(p.clone(),v).unwrap().map(|d|d.amount.amount).unwrap_or_default();
+    let cfg=|app:&cw_multi_test::App| -> Config {app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetConfig{}).unwrap()};
+    for _ in 0..3 {app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::MintPass{numbers:[1,2,3,4,5,6]},&coins(100_000_000,"uluna")).unwrap();}
+    for v in ["validator","validatornext","validatorthird"] {assert_eq!(staked(&app,v),Uint128::new(100_000_000));}
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::BurnPass{token_id:1},&[]).unwrap();
+    app.update_block(|b|{b.time=b.time.plus_seconds(4*DAY_SECS+1);b.height+=1;});
+    app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::HarvestRewards{},&[]).unwrap();
+    let reward:Uint128=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetRewardReserve{}).unwrap();
+    assert!(!reward.is_zero());
+    app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessDueUnstakes{limit:None},&[]).unwrap();
+    for v in ["validator","validatornext","validatorthird"] {assert_eq!(staked(&app,v),Uint128::new(70_000_000));}
+    assert_eq!(cfg(&app).pending_claim_uluna,Uint128::new(90_000_000));
+    let change=ExecuteMsg::UpdateValidatorSlot{slot:1,new_validator:"validatorfourth".into()};
+    assert!(app.execute_contract(keeper.clone(),p.clone(),&change,&[]).is_err());
+    assert!(app.execute_contract(admin.clone(),p.clone(),&ExecuteMsg::UpdateValidatorSlot{slot:1,new_validator:"validator".into()},&[]).is_err());
+    assert!(app.execute_contract(admin.clone(),p.clone(),&ExecuteMsg::UpdateValidator{new_validator:"validatorfourth".into()},&[]).is_err());
+    let admin_before=app.wrap().query_balance(admin.clone(),"uluna").unwrap().amount;
+    app.execute_contract(admin.clone(),p.clone(),&change,&[]).unwrap();
+    assert_eq!(staked(&app,"validatornext"),Uint128::zero());
+    for v in ["validator","validatorfourth","validatorthird"] {assert_eq!(staked(&app,v),Uint128::new(70_000_000));}
+    assert_eq!(cfg(&app).validators,vec!["validator".to_string(),"validatorfourth".to_string(),"validatorthird".to_string()]);
+    assert!(app.execute_contract(admin.clone(),p.clone(),&ExecuteMsg::UpdateValidatorSlot{slot:0,new_validator:"validatornext".into()},&[]).is_err());
+    assert_eq!(app.wrap().query_balance(admin,"uluna").unwrap().amount,admin_before);
+    app.update_block(|b|{b.time=b.time.plus_seconds(TERRA_UNBONDING_SECS+1);b.height+=1;});
+    app.update_block(|b|{b.height+=1;});
+    let before=app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount;
+    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:1},&[]).unwrap();
+    assert_eq!(app.wrap().query_balance(alice,"uluna").unwrap().amount,before+Uint128::new(90_000_000));
+    assert_eq!(cfg(&app).pending_claim_uluna,Uint128::zero());
 }
