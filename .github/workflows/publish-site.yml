@@ -48,7 +48,7 @@ jobs:
           site.feed(Path("index.html").read_text())
           assert {"history","weekly-results","more-draws","active-nfts","stake","jackpot","entropy-copy","entropy-paste","passes"} <= site.ids
           assert 'id="contract-title"' not in Path("index.html").read_text()
-          assert Path("index.html").read_text().index('id="weekly-results"') > Path("index.html").read_text().index('id="rules"')
+          assert Path("index.html").read_text().index('id="weekly-results"') < Path("index.html").read_text().index('id="rules"')
           PY
       - name: Package only public website assets
         run: |
