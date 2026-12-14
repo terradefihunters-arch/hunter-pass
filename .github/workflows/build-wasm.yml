@@ -52,8 +52,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cc -O3 -Wall -Wextra bot/hunter_vdf.c -o /tmp/hunter_vdf -lcrypto
-          node --check bot/bot.mjs
+          cc -O3 -Wall -Wextra manual/hunter_vdf.c -o /tmp/hunter_vdf -lcrypto
+          node --check manual-draw.js
+          python3 -m py_compile manual/prove.py
           python3 - <<'PY'
           import sys, subprocess
           from hashlib import sha256
