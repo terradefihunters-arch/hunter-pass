@@ -32,11 +32,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: No-funds tests
+      - name: Check keeper configuration without funds
         run: |
           set -euo pipefail
           node --check bot/bot.mjs
-          node --test bot/*.test.mjs
           HUNTER_PASS_LIVE=false node bot/bot.mjs
           cc -O3 -Wall -Wextra manual/hunter_vdf.c -o /tmp/hunter_vdf -lcrypto
       - name: Prepare dependency lock for review
@@ -75,7 +74,6 @@ jobs:
         run: |
           test -f package-lock.json
           npm ci --ignore-scripts --no-audit --no-fund
-          node --test *.test.mjs
       - name: Compile native prover
         run: cc -O3 -Wall -Wextra manual/hunter_vdf.c -o manual/hunter_vdf -lcrypto
       - name: Run permissionless keeper

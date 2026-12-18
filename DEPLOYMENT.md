@@ -1,7 +1,7 @@
 # Hunter Pass • experimental three-block Terra verifier
 
 This branch requires a fresh instantiation. Do not migrate a live contract. Phoenix-1 execution and wallet signing remain disabled. The hosted browser demo uses independent simulated draws.
-The compact full development WASM measured 811,213 uncompressed bytes, below the 819,200-byte reference limit. The [pinned build and gas notes](research/terra-gas/README.md) explain the reproduction. A passing size check does not authorize live deployment.
+The compact full development WASM measured 811,213 uncompressed bytes, below the 819,200-byte reference limit. The [archived build and gas notes](https://github.com/terradefihunters-arch/hunter-pass/blob/0a6651251cc26ec3bbded25e876d457521900ec0/research/terra-gas/README.md) describe the original measurement. A passing size check does not authorize live deployment.
 
 ## Authenticated draw inputs
 
@@ -23,10 +23,8 @@ After converting verified staking rewards, 10% of the resulting ampLUNA (rounded
 
 The contract has one account. Native matured principal and verified native rewards are separately accounted. Claims require liquid coverage of both. Conversion checks coverage and reconciles balance changes. Jackpot payments use accounted CW20 ampLUNA. A shortfall can block claims. Validator slashing or larger queues can delay or prevent withdrawals. Burns retain 10 LUNA and queue a nominal 90 LUNA. Wait at least four days for a batch, then 21 days from actual undelegation. At most 50 requests per batch and at least three days between batches. Processing needs transactions.
 
-## Reproduce the checks
+## Build the single development WASM
 
-Run cargo test --lib --locked -- --nocapture and cargo build --locked --release --target wasm32-unknown-unknown under contracts. From the repository root run node block-vector.cjs and node stake-test.cjs.
+Install Rust 1.85.1 with the `wasm32-unknown-unknown` target and `rust-src`, plus Node.js 22+. From the repository root run `bash scripts/build-size-wasm.sh`. It produces `contracts/artifacts/hunter_pass.wasm`, checks the uncompressed size, and prints a SHA-256 checksum. The GitHub build also packages this single artifact and checksum.
 
-The local cw-multi-test flow uses three synthetic block IDs. Separate consensus verifier fixtures validate real Phoenix-1 headers from 13 December 2026 at the Sunday cutoff and reject tampered inputs. These runs do not verify a full production VDF, live staking, real Eris conversion or production gas. See the isolated no-funds meter in research/terra-gas. The fee stress case deliberately exaggerates simulated yield.
-
-Any older operational instructions, scheduled workflows or fixtures referring to contribution windows are obsolete for this experimental branch. No production release is authorized by the tests.
+The former automated tests and experimental research are preserved in the [archived review revision](https://github.com/terradefihunters-arch/hunter-pass/tree/0a6651251cc26ec3bbded25e876d457521900ec0), not in current main. The [archived GitHub build](https://github.com/terradefihunters-arch/hunter-pass/actions/runs/50284022015) passed 32 tests on that earlier source. Neither that build nor this size check is permission to deploy to Phoenix-1 or enable keeper signing.

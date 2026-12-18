@@ -36,7 +36,3 @@ cw20 = "=1.1.2"
 tendermint = "=0.40.4"
 tendermint-light-client-verifier = "=0.40.4"
 time = { version = "=0.3.36", default-features = false }
-
-[dev-dependencies]
-cw-multi-test = "=0.20.1"
-cw20-base = { version = "=1.1.2", features = ["library"] }

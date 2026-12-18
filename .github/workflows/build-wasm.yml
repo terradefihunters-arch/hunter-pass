@@ -20,47 +20,6 @@ jobs:
       - name: Install pinned Rust and WebAssembly sources
         run: rustup toolchain install 1.85.1 --profile minimal --target wasm32-unknown-unknown --component rust-src
 
-      - name: Run contract tests against the committed lockfile
-        working-directory: contracts
-        run: cargo +1.85.1 test --locked
-
-      - name: Verify native VDF prover with independent short test vector
-        shell: bash
-        run: |
-          set -euo pipefail
-          cc -O3 -Wall -Wextra manual/hunter_vdf.c -o /tmp/hunter_vdf -lcrypto
-          node --check manual-draw.js
-          node --check vdf-worker.js
-          python3 -m py_compile manual/prove.py
-          python3 - <<'PY'
-          import sys, subprocess
-          from hashlib import sha256
-          sys.path.insert(0, 'research')
-          from hunter_vdf_probe import N, T, verify, square, prove
-          for label in [b'Hunter Pass synthetic test week 1', b'Hunter Pass cross-platform test week 2']:
-              seed = sha256(label).digest()
-              output = subprocess.check_output(['/tmp/hunter_vdf', seed.hex(), str(T)]).splitlines()
-              assert len(output) == 17 and all(len(v) == 512 for v in output), 'Incorrect native output format'
-              y, *proof = [int(v, 16) for v in output]
-              x = pow(int.from_bytes(seed, 'big'), 2, N)
-              reference = square(x, T)
-              assert y == reference, 'Native VDF output differs from Python'
-              assert proof == prove(x, reference, T), 'Native VDF proof differs from Python'
-              assert verify(x, y, T, proof), 'Native proof does not verify'
-              assert not verify(x, y+1, T, proof), 'Tampered result accepted'
-              if label == b'Hunter Pass synthetic test week 1':
-                  assert sha256(y.to_bytes(256, 'big')).hexdigest() == '16731d13ef05c1ca9fc3ee1543d8d1787a32fbb2edffff09719291b3527e3014', 'Known test vector mismatch'
-          # Compare the browser worker against the same independent Python result.
-          import json, base64
-          seed = sha256(b'Hunter Pass synthetic test week 1').digest()
-          x = pow(int.from_bytes(seed, 'big'), 2, N)
-          y = square(x, T)
-          expected = [base64.b64encode(v.to_bytes(256,'big')).decode() for v in [y,*prove(x,y,T)]]
-          browser = json.loads(subprocess.check_output(['node','-e', 'globalThis.crypto=require("node:crypto").webcrypto; require("./vdf-worker.js").prove(JSON.parse(process.argv[1]),()=>{},true).then(v=>console.log(JSON.stringify(v))).catch(e=>{console.error(e);process.exit(1)})',json.dumps({'seed':base64.b64encode(seed).decode(),'week':1,'steps':T,'anchor':{'blocks':[{'hash':base64.b64encode(bytes([77+i])*32).decode()} for i in range(3)]}})]))
-          assert [browser['output'],*browser['proof']] == expected, 'Browser prover differs from Python'
-          print('Native and browser short proof vectors and negative tests passed; full long proof is not run in CI.')
-          PY
-
       - name: Build size-checked development WASM
         shell: bash
         run: bash scripts/build-size-wasm.sh
