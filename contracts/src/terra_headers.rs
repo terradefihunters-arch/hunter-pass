@@ -1,7 +1,7 @@
 //! Permissionless transport for authenticated Terra consensus headers.
 //! No RPC trust: the checkpoint is pinned at instantiation, then advanced using
 //! the upstream Tendermint light-client verifier and its trust assumptions.
-use super::{AnchorBlock, SudoMsg};
+use super::{AnchorBlock, DrawAnchor};
 use cosmwasm_std::{Binary, Env, StdError, StdResult};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -118,7 +118,7 @@ pub(crate) fn seconds(h: &Header) -> StdResult<u64> {
 
 pub(crate) fn draw_anchor(
     env: &Env, cutoff: u64, scheduled_at: u64, predecessors: &[Header; 3], finalized: &Header,
-) -> StdResult<SudoMsg> {
+) -> StdResult<DrawAnchor> {
     let [prior, first, second] = predecessors;
     let mut prev = prior;
     if seconds(prior)? >= cutoff { return Err(bad("Predecessor is not before cutoff")); }
@@ -134,7 +134,7 @@ pub(crate) fn draw_anchor(
     let from = |h: &Header| -> StdResult<AnchorBlock> {
         Ok(AnchorBlock { height: h.height.value(), time: seconds(h)?, hash: Binary::from(h.hash().as_bytes()) })
     };
-    Ok(SudoMsg {
+    Ok(DrawAnchor {
         scheduled_at, prior_height: prior.height.value(), prior_time: seconds(prior)?,
         blocks: [from(first)?, from(second)?, from(finalized)?],
     })

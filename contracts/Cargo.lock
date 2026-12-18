@@ -706,14 +706,11 @@ dependencies = [
 name = "hunter-pass"
 version = "0.1.0"
 dependencies = [
- "bech32",
  "cosmwasm-std",
  "cw-storage-plus 1.2.0",
- "cw2 1.1.2",
  "cw20",
  "cw721 0.18.0",
  "cw721-base 0.18.0",
- "hex",
  "num-bigint",
  "serde",
  "sha2 0.10.9",

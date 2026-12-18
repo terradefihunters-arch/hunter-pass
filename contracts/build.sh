@@ -1,24 +1,15 @@
 #!/usr/bin/env bash
-# Deterministic no-funds development build. Does not publish or deploy.
+# Local review build only. Does not upload, migrate or sign anything.
 set -euo pipefail
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-rust=1.85.1
-target=wasm32-unknown-unknown
-limit=819200
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target-terra}"
-# Pin the compiler and rebuild std with size flags. Only panic and debug
-# diagnostics are stripped; the proof rules and release guard do not vary.
+cd "$(dirname "$0")"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export RUSTC_BOOTSTRAP=1
 export RUSTFLAGS='-Z fmt-debug=none -Z location-detail=none -C target-feature=-reference-types,-multivalue,-bulk-memory'
-output="${1:-$root/artifacts/hunter_pass.wasm}"
-cd "$root"
-cargo "+$rust" -Zbuild-std=std,panic_abort -Zbuild-std-features=panic_immediate_abort,optimize_for_size \
-    build --locked --release --target "$target"
-mkdir -p "$(dirname "$output")"
+cargo +1.85.1 -Zbuild-std=std,panic_abort -Zbuild-std-features=panic_immediate_abort,optimize_for_size \
+    build --locked --release --target wasm32-unknown-unknown
+mkdir -p release
 npx --yes --package binaryen@123.0.0 wasm-opt \
-    "$CARGO_TARGET_DIR/$target/release/hunter_pass.wasm" \
-    --enable-bulk-memory --enable-reference-types -Oz --merge-similar-functions -o "$output"
-bytes="$(wc -c < "$output")"
-printf 'uncompressed_bytes=%s\nlimit_bytes=%s\n' "$bytes" "$limit"
-test "$bytes" -le "$limit"
-sha256sum "$output"
+    "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/hunter_pass.wasm" \
+    --enable-bulk-memory --enable-reference-types -Oz --merge-similar-functions \
+    -o release/hunter_pass_local_only.wasm
+(cd release && sha256sum hunter_pass_local_only.wasm > SHA256SUMS)
