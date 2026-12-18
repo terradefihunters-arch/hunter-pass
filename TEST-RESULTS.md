@@ -34,3 +34,7 @@ This is a local verification report, not a GitHub Actions run or a release appro
 | Principal reserve | Conversion was blocked when spending the rewards would leave the matured principal one micro-LUNA short. |
 
 **Still open** — The contract uses 4,294,967,296 VDF steps. The earlier short proof does not establish full proof timing or gas costs. Live Eris behavior and end-to-end draw automation remain unverified. This build accepts only the local chain.
+
+## Fee wallet update · 18 December 2026
+
+The six local checks above passed again, along with one new mocked test. Only the admin could change the fee wallet. Empty and self addresses were rejected. The change moved no funds. The next simulated conversion directed 10 of 100 new ampLUNA units to the new wallet and credited 90 to the jackpot. No live transactions were made.

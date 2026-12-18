@@ -75,6 +75,7 @@ pub enum Execute {
     AdvanceHeader { proof: Box<HeaderProof> },
     Anchor { proof: Box<HeaderProof>, predecessors: Box<[Header; 3]> },
     Settle { output: Binary, proof: Vec<Binary> },
+    UpdateFeeWallet { fee_wallet: String },
     Redelegate { validator: String },
     CheckImmutable {},
 }
@@ -271,6 +272,15 @@ pub fn execute(mut d: DepsMut, e: Env, i: MessageInfo, m: Execute) -> StdResult<
             l.due_principal = l.due_principal.checked_sub(Uint128::new(EXIT))?;
             EXITS.remove(d.storage, id);
             Response::new().add_message(BankMsg::Send { to_address: i.sender.to_string(), amount: vec![coin(EXIT, DENOM)] })
+        }
+        Execute::UpdateFeeWallet { fee_wallet } => {
+            require(i.sender == c.admin, "Only admin may change fee wallet")?;
+            let wallet = d.api.addr_validate(&fee_wallet)?;
+            require(wallet != e.contract.address, "Invalid fee wallet")?;
+            let old = std::mem::replace(&mut c.fee_wallet, wallet);
+            CFG.save(d.storage, &c)?;
+            Response::new().add_attribute("action", "update_fee_wallet")
+                .add_attribute("old_fee_wallet", old).add_attribute("new_fee_wallet", c.fee_wallet)
         }
         Execute::Redelegate { validator } => {
             require(i.sender == c.admin && validator != c.validator, "Only admin may change validator")?;
