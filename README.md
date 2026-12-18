@@ -10,6 +10,4 @@ Rebuild locally with `bash contracts/build.sh` (Rust 1.85.1 with `rust-src` and 
 
 ## Tests
 
-Four local checks passed in the separate review package. The integration test replays three signed Terra blocks, verifies a real short VDF proof, and checks ampLUNA balances after payout. It also rejects invalid proofs, early settlement, and a second payout. Staking, fees, and redemption were checked in the same local suite.
-
-The quick run uses 65,536 squarings. The full 4,294,967,296-squaring run is pending. No real funds were used; this is not a mainnet release.
+[Open the test results](TEST-RESULTS.md) to see what passed, what was rejected, and what is still pending.
