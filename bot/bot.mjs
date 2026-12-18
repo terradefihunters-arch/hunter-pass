@@ -26,7 +26,7 @@ const gasPrice=GasPrice.fromString(GAS_PRICE);
 const client=await SigningCosmWasmClient.connectWithSigner(RPC_URL,wallet,{gasPrice});
 const query=m=>client.queryContractSmart(CONTRACT_ADDRESS,m);
 let spent=0n;
-const allowed=new Set(["start_draw","resolve_draw","process_payouts","process_due_unstakes","harvest_rewards","convert_rewards"]);
+const allowed=new Set(["resolve_draw","process_payouts","process_due_unstakes","harvest_rewards","convert_rewards"]);
 async function verify(){
  assert(await client.getChainId()==="phoenix-1","Wrong network");
  const ci=await client.getContract(CONTRACT_ADDRESS),code=await client.getCodeDetails(ci.codeId),config=await query({get_config:{}});
@@ -36,15 +36,14 @@ async function verify(){
 async function read(){
  const [state,challenge,payout,block]=await Promise.all([query({get_randomness_status:{}}),query({get_vdf_challenge:{}}),query({get_payout_status:{}}),client.getBlock()]);
  const now=Math.floor(Date.parse(block.header.time)/1000);
- assert(Number.isSafeInteger(now)&&uint(state.reveal_end)-uint(state.commit_end)===900,"Invalid schedule");
+ assert(Number.isSafeInteger(now)&&uint(state.scheduled_at)-uint(state.cutoff)===7200,"Invalid schedule");
  return {state,challenge,payout,now};
 }
 async function send(msg,week){
  const keys=Object.keys(msg);assert(keys.length===1&&allowed.has(keys[0]),"Operation is not allowlisted");
  await verify();const d=await read();
  assert(uint(d.state.week)===week,"Week changed");
- if(keys[0]==="start_draw")assert(!d.state.pending&&d.now>=uint(d.state.reveal_end),"Draw not due");
- if(keys[0]==="convert_rewards")assert(!d.state.pending&&d.now<uint(d.state.commit_end),"Conversion cutoff passed");
+ if(keys[0]==="convert_rewards")assert(!d.state.pending&&d.now<uint(d.state.cutoff),"Conversion cutoff passed");
  if(keys[0]==="resolve_draw")assert(d.challenge&&!d.payout&&uint(d.challenge.week)===week,"No matching challenge");
  if(keys[0]==="process_payouts")assert(d.payout&&uint(d.payout.week)===week,"No matching payout");
  const encoded={typeUrl:"/cosmwasm.wasm.v1.MsgExecuteContract",value:{sender:account.address,contract:CONTRACT_ADDRESS,msg:Buffer.from(JSON.stringify(msg)),funds:[]}};

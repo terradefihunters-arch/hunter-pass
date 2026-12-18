@@ -85,98 +85,54 @@ fn ensure_entries_open(now: u64, _next_draw_at: u64, _pending: bool) -> StdResul
     }
     Ok(())
 }
-// Commit–reveal contribution window: Sunday 16:00–16:15 UTC.
-// Every address may contribute once per draw; no minimum participant count.
-// No user-selected entropy or block timestamp is used after reveal closure.
-const REVEAL_WINDOW_SECS: u64 = 15 * 60;
+// Chain-only callback. The host MUST authenticate both adjacent headers from
+// consensus history. Never expose this input as a wallet or manager message.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Contribution { pub week: u64, pub commitment: Binary, pub revealed: bool }
-const CONTRIBUTIONS: Map<&str, Contribution> = Map::new("randomness_contribution_v1");
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct EntropyPool { pub week: u64, pub committed: u64, pub revealed: u64, pub accumulator: [u8; 32] }
-const ENTROPY_POOL: Item<EntropyPool> = Item::new("randomness_pool_v1");
+pub struct SudoMsg {
+    pub scheduled_at: u64,
+    pub prior_height: u64,
+    pub prior_time: u64,
+    pub next_time: u64,
+    pub prior_hash: Binary,
+}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct VdfChallenge {
-    pub week: u64,
-    pub seed: Binary,
-    pub steps: u64,
-    pub revealed: u64,
+    pub week: u64, pub seed: Binary, pub steps: u64, pub anchor: SudoMsg,
 }
-const VDF_CHALLENGE: Item<VdfChallenge> = Item::new("commit_reveal_vdf_challenge_v1");
+const VDF_CHALLENGE: Item<VdfChallenge> = Item::new("block_vdf_challenge_v2");
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RandomnessStatus {
-    pub week: u64, pub commit_end: u64, pub reveal_end: u64,
-    pub committed: u64, pub revealed: u64, pub pending: bool,
-}
-fn entropy_pool(storage: &dyn cosmwasm_std::Storage, week: u64) -> StdResult<EntropyPool> {
-    Ok(ENTROPY_POOL.may_load(storage)?.filter(|p| p.week == week)
-        .unwrap_or(EntropyPool {week, committed:0, revealed:0, accumulator:[0;32]}))
+    pub week: u64, pub cutoff: u64, pub scheduled_at: u64, pub pending: bool,
 }
 fn randomness_status(deps: Deps) -> StdResult<RandomnessStatus> {
     let cfg = CONFIG.load(deps.storage)?;
     let pending = PENDING_DRAW.may_load(deps.storage)?.is_some();
-    let scheduled = if pending { cfg.next_draw_at.checked_sub(DRAW_INTERVAL_SECS).ok_or_else(|| StdError::generic_err("Schedule underflow"))? } else {cfg.next_draw_at};
+    let scheduled_at = if pending { cfg.next_draw_at.checked_sub(DRAW_INTERVAL_SECS).ok_or_else(|| StdError::generic_err("Schedule underflow"))? } else {cfg.next_draw_at};
     let week = cfg.current_week.checked_add(1).ok_or_else(|| StdError::generic_err("Week overflow"))?;
-    let commit_end = scheduled.checked_sub(MINT_CLOSE_BEFORE_SECS).ok_or_else(|| StdError::generic_err("Invalid cutoff"))?;
-    let pool = entropy_pool(deps.storage,week)?;
-    Ok(RandomnessStatus {week,commit_end,reveal_end:commit_end+REVEAL_WINDOW_SECS,committed:pool.committed,revealed:pool.revealed,pending})
+    let cutoff = scheduled_at.checked_sub(MINT_CLOSE_BEFORE_SECS).ok_or_else(|| StdError::generic_err("Invalid cutoff"))?;
+    Ok(RandomnessStatus {week,cutoff,scheduled_at,pending})
 }
-// Length-prefix fields to bind a contribution to its chain, contract, week and sender.
-fn entropy_digest(domain: &[u8], env: &Env, week: u64, sender: &str, secret: &[u8]) -> [u8;32] {
-    let mut data = Vec::new();
-    let week_bytes = week.to_be_bytes();
-    for field in [domain,env.block.chain_id.as_bytes(),env.contract.address.as_bytes(),&week_bytes[..],sender.as_bytes(),secret] {
-        data.extend_from_slice(&(field.len() as u32).to_be_bytes()); data.extend_from_slice(field);
+fn block_seed(env: &Env, week: u64, anchor: &SudoMsg) -> [u8;32] {
+    let mut bytes=b"HunterPass/block-vdf/v2".to_vec();
+    for field in [env.block.chain_id.as_bytes(), env.contract.address.as_bytes()] {
+        bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(field);
     }
-    derive_randomness(&data)
+    for value in [week,anchor.scheduled_at,anchor.prior_height] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(anchor.prior_hash.as_slice());
+    derive_randomness(&bytes)
 }
-fn commit_entropy(deps: DepsMut, env: Env, info: MessageInfo, commitment: Binary) -> StdResult<Response> {
-    no_draw_funds(&info)?;
-    let status=randomness_status(deps.as_ref())?;
-    if status.pending || env.block.time.seconds() >= status.commit_end || commitment.len()!=32 {
-        return Err(StdError::generic_err("Commit window closed or invalid commitment."));
-    }
-    let who=info.sender.as_str();
-    if CONTRIBUTIONS.may_load(deps.storage,who)?.map(|c| c.week==status.week).unwrap_or(false) {
-        return Err(StdError::generic_err("One commitment per address per week."));
-    }
-    let mut pool=entropy_pool(deps.storage,status.week)?;
-    pool.committed=pool.committed.checked_add(1).ok_or_else(||StdError::generic_err("Commit count overflow"))?;
-    CONTRIBUTIONS.save(deps.storage,who,&Contribution{week:status.week,commitment,revealed:false})?;
-    ENTROPY_POOL.save(deps.storage,&pool)?;
-    Ok(Response::new().add_attribute("action","commit_entropy").add_attribute("week",status.week.to_string()))
-}
-fn reveal_entropy(deps: DepsMut, env: Env, info: MessageInfo, secret: Binary) -> StdResult<Response> {
-    no_draw_funds(&info)?;
-    let status=randomness_status(deps.as_ref())?;
-    let now=env.block.time.seconds();
-    if status.pending || now<status.commit_end || now>=status.reveal_end || secret.len()!=64 {
-        return Err(StdError::generic_err("Reveal only within the fixed 15 minute window."));
-    }
-    let who=info.sender.as_str();
-    let mut c=CONTRIBUTIONS.load(deps.storage,who)?;
-    if c.week!=status.week || c.revealed || c.commitment.as_slice()!=entropy_digest(b"HunterPass/commit/v1",&env,status.week,who,secret.as_slice()).as_slice() {
-        return Err(StdError::generic_err("Invalid, duplicate or unmatched reveal."));
-    }
-    let mut pool=entropy_pool(deps.storage,status.week)?;
-    let contribution=entropy_digest(b"HunterPass/contribution/v1",&env,status.week,who,secret.as_slice());
-    // Commutative fixed-size accumulator: independent of reveal order, O(1) gas per reveal.
-    // Address-bound hashes prevent identical secrets canceling trivially. This is not an audited beacon.
-    for (a,b) in pool.accumulator.iter_mut().zip(contribution.iter()) { *a ^= *b; }
-    pool.revealed=pool.revealed.checked_add(1).ok_or_else(||StdError::generic_err("Reveal count overflow"))?;
-    c.revealed=true;
-    CONTRIBUTIONS.save(deps.storage,who,&c)?;
-    ENTROPY_POOL.save(deps.storage,&pool)?;
-    Ok(Response::new().add_attribute("action","reveal_entropy").add_attribute("week",status.week.to_string()))
-}
-fn pool_seed(env: &Env, pool: &EntropyPool) -> [u8;32] {
-    let mut material=pool.accumulator.to_vec();
-    material.extend_from_slice(&pool.revealed.to_be_bytes());
-    entropy_digest(b"HunterPass/vdf/commit-reveal/v1",env,pool.week,"",&material)
+#[cfg(test)]
+fn mock_anchor(env:&Env, scheduled_at:u64)->SudoMsg {
+    SudoMsg{scheduled_at,prior_height:env.block.height-1,prior_time:scheduled_at-1,
+        next_time:scheduled_at,prior_hash:Binary::from(vec![77;32])}
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
+    pub protocol_fee_recipient: String,
     pub admin: String,
     pub validator: String,
     pub denom: String,
@@ -282,6 +238,7 @@ pub struct PassTerms {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InstantiateMsg {
+    pub protocol_fee_recipient: String,
     pub admin: Option<String>,
     /// Terra validator adresi (terravaloper1...)
     pub validator: String,
@@ -320,9 +277,7 @@ pub enum ExecuteMsg {
     SyncDonations {},
     HarvestRewards {},
     ConvertRewards {},
-    CommitEntropy { commitment: Binary },
-    RevealEntropy { secret: Binary },
-    StartDraw {},
+
     ResolveDraw { output: Binary, proof: Vec<Binary> },
     ProcessPayouts {},
 
@@ -377,7 +332,7 @@ pub enum QueryMsg {
     GetDrawStatus {},
     GetVdfChallenge {},
     GetRandomnessStatus {},
-    GetContribution { address: String },
+
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -405,14 +360,14 @@ pub struct DrawsResponse {
 pub const CONFIG: Item<Config> = Item::new("config");
 // Storage layout marker for auditing; migration is permanently rejected.
 const STORAGE_LAYOUT: Item<u32> = Item::new("principal_storage_layout");
-const LAYOUT_VERSION: u32 = 3;
+const LAYOUT_VERSION: u32 = 4;
 const OWNER_EXITS: Map<(&str, u64), ()> = Map::new("owner_unclaimed_exits");
 const ACCOUNTED_AMP: Item<Uint128> = Item::new("single_contract_jackpot");
-const PROTOCOL_FEE_RECIPIENT: &str = "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y";
+
 const MATCHING_NFTS: Map<(u64, u64), ()> = Map::new("matching_nfts_653");
 const DRAW_POT: Item<Uint128> = Item::new("draw_pot_amp");
 // Lazy cutoff snapshot: no iteration over the entire NFT supply.
-// The first post-cutoff mutation or StartDraw freezes the original cohort.
+// The first post-cutoff mutation or the chain callback freezes the original cohort.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct DrawSnapshot { week: u64, max_id: u64, active: u64 }
 const DRAW_SNAPSHOT: Item<DrawSnapshot> = Item::new("draw_snapshot_v3");
@@ -443,7 +398,7 @@ fn freeze_owner(storage:&mut dyn cosmwasm_std::Storage,s:&DrawSnapshot,id:u64,ow
 }
 fn advance_missed_schedule(cfg:&mut Config,now:u64)->StdResult<()>{
     // A delayed round is never rerolled. Once it settles, calendar slots
-    // whose commit cutoff already passed are skipped, not retroactively drawn.
+    // whose entry cutoff already passed are skipped, not retroactively drawn.
     if now>=cfg.next_draw_at.saturating_sub(MINT_CLOSE_BEFORE_SECS){
         cfg.next_draw_at=next_sunday_draw(now.checked_add(MINT_CLOSE_BEFORE_SECS).ok_or_else(||StdError::generic_err("Schedule overflow"))?)?;
     }Ok(())
@@ -473,6 +428,8 @@ pub struct WinnerReceiptPage {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NumberDraw {
+    pub challenge: VdfChallenge,
+    pub draw_seed: Binary,
     pub week: u64,
     pub target_round: u64,
     pub numbers: [u8; 6],
@@ -515,7 +472,7 @@ fn jackpot_balance(deps: Deps, env: &Env) -> StdResult<JackpotBalanceResponse> {
         amp_luna_balance: actual, token: cosmwasm_std::Addr::unchecked(ERIS_MAINNET_TOKEN),
         available_amp_luna: accounted.checked_sub(reserved)?,
         reserved_amp_luna: reserved, unallocated_amp_luna: actual.checked_sub(accounted)?,
-        settlement_enabled: true, protocol_fee_recipient: PROTOCOL_FEE_RECIPIENT.into(),
+        settlement_enabled: true, protocol_fee_recipient: CONFIG.load(deps.storage)?.protocol_fee_recipient,
         protocol_fee_bps: 1000,
     })
 }
@@ -694,6 +651,24 @@ fn nft_contract() -> HunterPassNft {
     Cw721ContractBase::default()
 }
 
+// Chosen exactly once, by the deployer. The validator manager cannot redirect it.
+fn validate_fee_recipient(deps: Deps, env: &Env, value: &str) -> StdResult<String> {
+    use bech32::FromBase32;
+    let (hrp, data, variant) = bech32::decode(value)
+        .map_err(|_|StdError::generic_err("Invalid fee wallet checksum."))?;
+    let raw = Vec::<u8>::from_base32(&data)
+        .map_err(|_|StdError::generic_err("Invalid fee account encoding."))?;
+    if hrp != "terra" || variant != bech32::Variant::Bech32 || raw.len()!=20 || raw.iter().all(|v| *v==0) {
+        return Err(StdError::generic_err("Expected a 20-byte Terra wallet."));
+    }
+    let addr = deps.api.addr_validate(value)?;
+    if addr == env.contract.address || value == ERIS_MAINNET_HUB || value == ERIS_MAINNET_TOKEN
+        || !value.starts_with("terra1") || value.len() != 44 {
+        return Err(StdError::generic_err("Expected a Terra account wallet for protocol fees."));
+    }
+    Ok(addr.into_string())
+}
+
 #[entry_point]
 pub fn instantiate(
     mut deps: DepsMut,
@@ -705,6 +680,7 @@ pub fn instantiate(
     if !info.funds.is_empty() || msg.denom.as_deref().unwrap_or("uluna") != "uluna" {
         return Err(StdError::generic_err("Instantiate requires uluna configuration and no funds."));
     }
+    let fee_wallet = validate_fee_recipient(deps.as_ref(), &env, &msg.protocol_fee_recipient)?;
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
     let admin = match msg.admin {
@@ -735,6 +711,7 @@ pub fn instantiate(
     }
 
     let config = Config {
+        protocol_fee_recipient: fee_wallet,
         admin: admin.clone(),
         validator: validator.clone(),
         denom: msg.denom.unwrap_or_else(|| "uluna".to_string()),
@@ -854,12 +831,7 @@ pub fn execute(
         ExecuteMsg::SyncDonations {} => sync_donations(deps, env, info),
         ExecuteMsg::HarvestRewards {} => harvest_rewards(deps, env, info),
         ExecuteMsg::ConvertRewards {} => convert_rewards(deps, env, info),
-        ExecuteMsg::CommitEntropy { commitment } => commit_entropy(deps, env, info, commitment),
-        ExecuteMsg::RevealEntropy { secret } => reveal_entropy(deps, env, info, secret),
-        ExecuteMsg::StartDraw {} => {
-            no_draw_funds(&info)?;
-            execute_start_draw(deps, env)
-        },
+
         ExecuteMsg::ResolveDraw { output, proof } => {
             no_draw_funds(&info)?;
             execute_resolve_number_draw(deps, env, info, output, proof)
@@ -915,7 +887,7 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
     let context = ErisConversion {
         reward_uluna: reward, retained_uluna: retained, native_before,
         token_before: amp_balance(deps.as_ref(), &env.contract.address)?,
-        fee_before: amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(PROTOCOL_FEE_RECIPIENT))?,
+        fee_before: amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(CONFIG.load(deps.storage)?.protocol_fee_recipient))?,
         minted: None,
     };
     ERIS_CONVERSION.save(deps.storage, &context)?;
@@ -1430,32 +1402,39 @@ fn execute_claim_redemption(
 
 /// Development-only planning. A real deployment requires independently
 /// authenticated finalized target data, not just the host block time.
-fn execute_start_draw(deps: DepsMut, env: Env) -> StdResult<Response> {
+#[entry_point]
+pub fn sudo(deps: DepsMut, env: Env, anchor: SudoMsg) -> StdResult<Response> {
+    ensure_development_chain(&env)?;
     let mut config = CONFIG.load(deps.storage)?;
     let status = randomness_status(deps.as_ref())?;
-    if status.pending || env.block.time.seconds() < status.reveal_end || !is_scheduled_draw(config.next_draw_at) {
-        return Err(StdError::generic_err("Wait until the reveal window closes and settle any pending draw."));
+    let scheduled=status.scheduled_at;
+    if status.pending || !is_scheduled_draw(scheduled) || anchor.scheduled_at != scheduled ||
+        anchor.prior_time >= scheduled || anchor.next_time < scheduled ||
+        anchor.next_time > env.block.time.seconds() || anchor.prior_height == 0 ||
+        anchor.prior_height >= env.block.height || anchor.prior_hash.len()!=32 ||
+        anchor.prior_hash.as_slice().iter().all(|b| *b==0) {
+        return Err(StdError::generic_err("Expected the canonical block immediately before this Sunday 18:00 UTC."));
     }
     let week = status.week;
-    let pool = entropy_pool(deps.storage,week)?;
+
     let snapshot=freeze_if_due(deps.storage,&config,env.block.time.seconds())?.ok_or_else(||StdError::generic_err("Missing cutoff snapshot"))?;
     config.next_draw_at = next_sunday_draw(config.next_draw_at)?;
-    if snapshot.active == 0 || pool.revealed == 0 {
+    if snapshot.active == 0 {
         config.current_week = week;
         advance_missed_schedule(&mut config,env.block.time.seconds())?;
         DRAW_SNAPSHOT.remove(deps.storage);
         CONFIG.save(deps.storage,&config)?;
-        return Ok(Response::new().add_attribute("action",if pool.revealed==0 {"skip_no_reveals"} else {"skip_no_entries"}).add_attribute("week",week.to_string()));
+        return Ok(Response::new().add_attribute("action","skip_no_entries").add_attribute("week",week.to_string()));
     }
     let balance=jackpot_balance(deps.as_ref(),&env)?;
     if !balance.reserved_amp_luna.is_zero() {return Err(StdError::generic_err("Vault still has reserved funds."));}
-    let challenge=VdfChallenge{week,seed:Binary::from(pool_seed(&env,&pool).to_vec()),steps:vdf::STEPS,revealed:pool.revealed};
+    let challenge=VdfChallenge{week,seed:Binary::from(block_seed(&env,week,&anchor).to_vec()),steps:vdf::STEPS,anchor};
     // target_round remains the historical numeric identifier for ABI compatibility; it is the week, NOT a beacon round.
     PENDING_DRAW.save(deps.storage,&PendingDraw{week,target_round:week,started_at:env.block.time.seconds(),balance_before_withdraw_uluna:Uint128::zero(),withdrawn_staking_rewards_uluna:None,prize_uluna:None})?;
     CONFIG.save(deps.storage,&config)?;
     DRAW_POT.save(deps.storage,&balance.available_amp_luna)?;
     VDF_CHALLENGE.save(deps.storage,&challenge)?;
-    Ok(Response::new().add_attribute("action","start_draw").add_attribute("week",week.to_string()).add_attribute("revealed",pool.revealed.to_string()).add_attribute("vdf_steps",vdf::STEPS.to_string()))
+    Ok(Response::new().add_attribute("action","start_draw").add_attribute("week",week.to_string()).add_attribute("anchor_height",challenge.anchor.prior_height.to_string()).add_attribute("block_hash",hex::encode(challenge.anchor.prior_hash.as_slice())).add_attribute("vdf_steps",vdf::STEPS.to_string()))
 }
 
 fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw, now:u64) -> StdResult<()> {
@@ -1482,11 +1461,12 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, outpu
         return Err(StdError::generic_err("Draw already verified."));
     }
     let challenge = VDF_CHALLENGE.load(deps.storage)?;
-    if challenge.week != pending.week || challenge.steps != vdf::STEPS || challenge.revealed == 0 {
+    if challenge.week != pending.week || challenge.steps != vdf::STEPS || challenge.seed.as_slice() != block_seed(&env,pending.week,&challenge.anchor).as_slice() {
         return Err(StdError::generic_err("Invalid VDF challenge."));
     }
     let pot = DRAW_POT.load(deps.storage)?;
-    let numbers = sample_six(vdf::verify(challenge.seed.as_slice(), &output, &proof)?)?;
+    let digest = vdf::verify(challenge.seed.as_slice(), &output, &proof)?;
+    let numbers = sample_six(digest)?;
     let combo = combination_key(numbers)?;
     let snapshot=DRAW_SNAPSHOT.load(deps.storage)?;
     if snapshot.week!=pending.week{return Err(StdError::generic_err("Wrong snapshot week"));}
@@ -1496,6 +1476,7 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, outpu
     };
     let (share, _) = split_jackpot(pot, winner_count)?;
     let mut draw = NumberDraw {
+        challenge, draw_seed: Binary::from(digest.to_vec()),
         week: pending.week, target_round: pending.target_round, numbers, pot_amp: pot,
         winner_count, share_amp: share, processed: 0, paid_amp: Uint128::zero(), last_token_id: None,
     };
@@ -1638,7 +1619,7 @@ fn finish_conversion(deps: DepsMut, env: &Env, ctx: ErisConversion, current_bala
     let fee = conversion_fee(&ctx,minted)?;
     let net = minted.checked_sub(fee)?;
     if amp_balance(deps.as_ref(), &env.contract.address)? != ctx.token_before.checked_add(net)?
-        || amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(PROTOCOL_FEE_RECIPIENT))? != ctx.fee_before.checked_add(fee)?
+        || amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(CONFIG.load(deps.storage)?.protocol_fee_recipient))? != ctx.fee_before.checked_add(fee)?
         || current_balance != ctx.native_before.checked_sub(ctx.reward_uluna.checked_sub(ctx.retained_uluna)?)?
         || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
         return Err(StdError::generic_err("Final reward transfer reconciliation failed."));
@@ -1736,7 +1717,7 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
                 return finish_conversion(deps, &env, ctx, current_balance);
             }
             Ok(Response::new().add_attribute("minted_amp", minted.to_string())
-                .add_submessage(SubMsg::reply_on_success(amp_transfer(PROTOCOL_FEE_RECIPIENT.into(), fee)?, REPLY_ERIS_FORWARD_ID)))
+                .add_submessage(SubMsg::reply_on_success(amp_transfer(CONFIG.load(deps.storage)?.protocol_fee_recipient, fee)?, REPLY_ERIS_FORWARD_ID)))
         }
         REPLY_ERIS_FORWARD_ID => {
             ensure_eris_chain(&env)?;
@@ -1940,10 +1921,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         }
         QueryMsg::GetVdfChallenge {} => to_json_binary(&VDF_CHALLENGE.may_load(deps.storage)?),
         QueryMsg::GetRandomnessStatus {} => to_json_binary(&randomness_status(deps)?),
-        QueryMsg::GetContribution { address } => {
-            let address=deps.api.addr_validate(&address)?;
-            to_json_binary(&CONTRIBUTIONS.may_load(deps.storage,address.as_str())?)
-        },
+
         QueryMsg::GetDrawStatus {} => {
             let config = CONFIG.load(deps.storage)?;
             let pending_draw = PENDING_DRAW.may_load(deps.storage)?;
@@ -2032,6 +2010,7 @@ mod tests {
         let mut deps = mock_dependencies();
         let env = mock_env();
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: VALIDATOR_1.to_string(), denom: None,
             nft_name: None, nft_symbol: None, base_token_uri: None,
             entry_deposit_uluna: None, exit_return_uluna: None,
@@ -2068,6 +2047,7 @@ mod tests {
             env.clone(),
             mock_info("admin", &[]),
             InstantiateMsg {
+            protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
                 admin: None,
                 validator: VALIDATOR_1.to_string(),
                 denom: None,
@@ -2179,6 +2159,7 @@ mod added_security_tests {
             env,
             mock_info("admin", &[]),
             InstantiateMsg {
+            protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
                 admin: None,
                 validator: VALIDATOR.to_string(),
                 denom: None,
@@ -2444,7 +2425,13 @@ mod added_security_tests {
         deps.querier.update_balance(env.contract.address.to_string(), coins(90_000_000, "uluna"));
         assert!(execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
             ExecuteMsg::ClaimRedemption { token_id: 1 }).is_err());
-        deps.querier.update_balance(env.contract.address.to_string(), coins(190_000_000, "uluna"));
+        DRAW_BOUNTY_RESERVE.save(deps.as_mut().storage,&Uint128::new(10_000_000)).unwrap();
+        for liquid in [190_000_000,199_999_999] {
+            deps.querier.update_balance(env.contract.address.to_string(), coins(liquid,"uluna"));
+            assert!(execute(deps.as_mut(),env.clone(),mock_info(USER_A,&[]),
+                ExecuteMsg::ClaimRedemption{token_id:1}).is_err());
+        }
+        deps.querier.update_balance(env.contract.address.to_string(), coins(200_000_000,"uluna"));
         let response = execute(deps.as_mut(), env, mock_info(USER_A, &[]),
             ExecuteMsg::ClaimRedemption { token_id: 1 }).unwrap();
         match &response.messages[0].msg {
@@ -2508,8 +2495,6 @@ mod fixed_sunday_schedule_tests {
             assert!(ensure_entries_open(draw + 7200, next_sunday_draw(draw).unwrap(), true).is_ok());
             assert!(ensure_entries_open(draw + 7200, draw, false).is_ok());
 
-
-
         }
     }
 
@@ -2519,6 +2504,7 @@ mod fixed_sunday_schedule_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(DRAW - 7201);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
             exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
@@ -2529,9 +2515,9 @@ mod fixed_sunday_schedule_tests {
         assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &[]), ExecuteMsg::TransferNft {
             recipient: "bob".to_string(), token_id: "1".to_string(),
         }).unwrap_err().to_string().contains("closed"));
-        assert!(execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), ExecuteMsg::StartDraw {}).is_err());
+        assert!(sudo(deps.as_mut(), env.clone(), mock_anchor(&env,DRAW)).is_err());
         env.block.time = Timestamp::from_seconds(DRAW);
-        execute(deps.as_mut(), env.clone(), mock_info("bot", &[]), ExecuteMsg::StartDraw {}).unwrap();
+        sudo(deps.as_mut(), env.clone(), mock_anchor(&env,DRAW)).unwrap();
         assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().next_draw_at, next_sunday_draw(DRAW).unwrap());
         assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).is_err());
         env.block.time = Timestamp::from_seconds(DRAW + 7200);
@@ -2559,6 +2545,7 @@ mod immutable_number_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1_700_000_000);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
             exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
@@ -2592,7 +2579,7 @@ mod immutable_number_tests {
             ExecuteMsg::MintPass { numbers: [1,2,3,4,5,53] }).unwrap();
         assert_eq!(PASS_METADATA.load(deps.as_ref().storage, 2).unwrap().numbers, original.numbers);
         assert_eq!(COMBINATION_COUNTS.load(deps.as_ref().storage, combination_key(original.numbers).unwrap()).unwrap(), 1);
-        assert!(execute(deps.as_mut(), env, mock_info("bot", &[]), ExecuteMsg::StartDraw {}).is_err());
+        assert!(sudo(deps.as_mut(), env.clone(), mock_anchor(&env,1798999200)).is_err());
     }
 }
 
@@ -2669,6 +2656,7 @@ mod immutable_admin_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1798999200 - 7201);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: "validator".into(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
             exit_return_uluna: None, extra_stake_secs: None, unbonding_secs: None,
@@ -2727,39 +2715,34 @@ mod immutable_admin_tests {
 }
 
 #[cfg(test)]
-mod commit_reveal_tests {
+mod block_tests {
     use super::*;
-    use cosmwasm_std::{Timestamp,testing::{mock_dependencies,mock_env,mock_info}};
     #[test]
-    fn one_reveal_suffices_and_no_reveal_rolls_over() {
-        let mut deps=mock_dependencies();
-        let mut env=mock_env();env.block.chain_id="hunter-pass-local".into();
-        let scheduled=1798999200u64;
-        let cutoff=scheduled-MINT_CLOSE_BEFORE_SECS;
-        env.block.time=Timestamp::from_seconds(cutoff-1);
-        instantiate(deps.as_mut(),env.clone(),mock_info("admin",&[]),InstantiateMsg{
-            admin:None,validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
-            base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None
-        }).unwrap();
-        let secret=Binary::from(vec![42u8;64]);
-        let c=Binary::from(entropy_digest(b"HunterPass/commit/v1",&env,1,"alice",secret.as_slice()).to_vec());
-        let msg=ExecuteMsg::CommitEntropy{commitment:c};
-        execute(deps.as_mut(),env.clone(),mock_info("alice",&[]),msg.clone()).unwrap();
-        assert!(execute(deps.as_mut(),env.clone(),mock_info("alice",&[]),msg.clone()).is_err());
-        assert!(execute(deps.as_mut(),env.clone(),mock_info("alice",&[]),ExecuteMsg::RevealEntropy{secret:secret.clone()}).is_err());
-        env.block.time=Timestamp::from_seconds(cutoff);
-        assert!(execute(deps.as_mut(),env.clone(),mock_info("bobby",&[]),msg).is_err());
-        assert!(execute(deps.as_mut(),env.clone(),mock_info("alice",&[]),ExecuteMsg::RevealEntropy{secret:Binary::from(vec![0u8;64])}).is_err());
-        execute(deps.as_mut(),env.clone(),mock_info("alice",&[]),ExecuteMsg::RevealEntropy{secret:secret.clone()}).unwrap();
-        assert!(execute(deps.as_mut(),env.clone(),mock_info("alice",&[]),ExecuteMsg::RevealEntropy{secret}).is_err());
-        assert_eq!(randomness_status(deps.as_ref()).unwrap().revealed,1);
-        assert!(execute(deps.as_mut(),env.clone(),mock_info("anyone",&[]),ExecuteMsg::StartDraw{}).is_err());
-        env.block.time=Timestamp::from_seconds(cutoff+REVEAL_WINDOW_SECS);
-        // No minted entries; skip regardless of the reveal. No reward touched.
-        execute(deps.as_mut(),env.clone(),mock_info("anyone",&[]),ExecuteMsg::StartDraw{}).unwrap();
-        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().current_week,1);
-        env.block.time=Timestamp::from_seconds(cutoff+DRAW_INTERVAL_SECS+REVEAL_WINDOW_SECS);
-        execute(deps.as_mut(),env,mock_info("anyone",&[]),ExecuteMsg::StartDraw{}).unwrap();
-        assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().current_week,2);
+    fn invalid_fee_targets_rejected() {
+        let deps=cosmwasm_std::testing::mock_dependencies();
+        let env=cosmwasm_std::testing::mock_env();
+        for invalid in ["", "invalid", "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9x",env.contract.address.as_str(),ERIS_MAINNET_HUB,ERIS_MAINNET_TOKEN] {
+            assert!(validate_fee_recipient(deps.as_ref(),&env,invalid).is_err());
+        }
+    }
+    #[test]
+    fn no_public_entropy_or_start_messages() {
+        for msg in [r#"{"commit_entropy":{"commitment":"AA=="}}"#,r#"{"reveal_entropy":{"secret":"AA=="}}"#,r#"{"start_draw":{}}"#,r#"{"start_draw":{"prior_hash":"AA=="}}"#] {
+            assert!(cosmwasm_std::from_json::<ExecuteMsg>(msg.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn reject_repeats_in_every_position() {
+        for a in 0..6 { for b in a+1..6 {
+            let mut numbers=[1,2,3,4,5,53];
+            numbers[b]=numbers[a];
+            assert!(canonical_numbers(numbers).is_err());
+        }}
+        for n in 1..=53 { assert!(canonical_numbers([n;6]).is_err()); }
+        for i in 0u64..10000 {
+            let n=sample_six(derive_randomness(&i.to_be_bytes())).unwrap();
+            assert!(n[0]>=1 && n[5]<=53 && n.windows(2).all(|w| w[0]<w[1]));
+        }
     }
 }
+

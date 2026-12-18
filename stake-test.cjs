@@ -4,7 +4,7 @@ const source=fs.readFileSync('manual-draw.js','utf8');
 const elements={},getElementById=id=>elements[id]??={click(){}};
 const sends=[],address='demo',hash='a'.repeat(64);
 let approve=true;
-const chain={...HunterChain,DEPLOYMENT:{...HunterChain.DEPLOYMENT,principal:'mock'},terraAddress:()=>true,makeReader:()=>({publicData:async()=>({})})};
+const chain={...HunterChain,DEPLOYMENT:{...HunterChain.DEPLOYMENT,principal:'mock',feeRecipient:'terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y'},terraAddress:()=>true,makeReader:()=>({publicData:async()=>({})})};
 const mock={HunterChain:chain,fetch(){},confirm:()=>approve,keplr:{enable(){},getKey:()=>({bech32Address:address}),getOfflineSignerAuto:()=>({getAccounts:()=>[{address}]})}};
 const client={getChainId:()=>'phoenix-1',getContract:()=>({codeId:1}),getCodeDetails:()=>({checksum:hash}),disconnect(){},execute(...args){sends.push(args);return {transactionHash:hash}}};
 function setup(src){

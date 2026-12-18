@@ -1,6 +1,6 @@
 //! Transaction-level local chain simulation of the single Hunter Pass contract.
 //! Eris is a controlled mock hub with real CW20-base.
-//! Uses a genuine one-participant commit/reveal challenge and short test VDF.
+//! Simulates an authenticated native header callback and a short test VDF.
 use super::*;
 use cosmwasm_std::{coins, Addr, Api, Decimal, Storage, Timestamp, Validator};
 use cw_multi_test::{AddressGenerator, AppBuilder, ContractWrapper, Executor, StakingInfo, WasmKeeper};
@@ -63,6 +63,16 @@ fn fixture_execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) 
 
 #[test]
 fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
+    run_flow(15,FEE);
+}
+#[test]
+fn surplus_fees_reach_selected_wallet() {
+    // Artificially high mock yield exercises the positive fee after filling the bounty.
+    use bech32::ToBase32;
+    let second=bech32::encode("terra",vec![7u8;20].to_base32(),bech32::Variant::Bech32).unwrap();
+    run_flow(10000,&second);
+}
+fn run_flow(apr:u64,wallet:&str) {
     let admin=Addr::unchecked("admin");
     let alice=Addr::unchecked("alice");
     let bob=Addr::unchecked("bobby");
@@ -72,7 +82,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
             let mut block=cosmwasm_std::testing::mock_env().block;
             block.time=Timestamp::from_seconds(DRAW-2*DAY_SECS);
             block.chain_id="hunter-pass-local".into();
-            router.staking.setup(storage,StakingInfo{bonded_denom:"uluna".into(),unbonding_time:TERRA_UNBONDING_SECS,apr:Decimal::percent(15)}).unwrap();
+            router.staking.setup(storage,StakingInfo{bonded_denom:"uluna".into(),unbonding_time:TERRA_UNBONDING_SECS,apr:Decimal::percent(apr)}).unwrap();
             router.staking.add_validator(api,storage,&block,Validator{address:"validator".into(),commission:Decimal::zero(),max_commission:Decimal::one(),max_change_rate:Decimal::one()}).unwrap();
             for owner in [&admin,&alice,&bob,&keeper]{
                 router.bank.init_balance(storage,owner,coins(2_000_000_000,"uluna")).unwrap();
@@ -81,7 +91,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     app.update_block(|b|{b.chain_id="hunter-pass-local".into();b.time=Timestamp::from_seconds(DRAW-2*DAY_SECS);});
     let token_id=app.store_code(Box::new(ContractWrapper::new(cw20_base::contract::execute,cw20_base::contract::instantiate,cw20_base::contract::query)));
     let hub_id=app.store_code(Box::new(ContractWrapper::new(hub_exec,hub_init,hub_query)));
-    let principal_id=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_reply(reply).with_migrate(migrate)));
+    let principal_id=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_sudo(sudo).with_reply(reply).with_migrate(migrate)));
     let token=app.instantiate_contract(token_id,admin.clone(),&cw20_base::msg::InstantiateMsg{
         name:"Mock ampLUNA".into(),symbol:"ampLUNA".into(),decimals:6,
         initial_balances:vec![Cw20Coin{address:bob.to_string(),amount:Uint128::new(100_000_001)}],
@@ -91,6 +101,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(token.as_str(),ERIS_MAINNET_TOKEN);
     assert_eq!(hub.as_str(),ERIS_MAINNET_HUB);
     let p=app.instantiate_contract(principal_id,admin.clone(),&InstantiateMsg {
+        protocol_fee_recipient:wallet.into(),
         admin:None,validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
     },&[],"principal",None).unwrap();
@@ -98,14 +109,14 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     let migration = MigrateMsg {new_entry_deposit_uluna:None,new_exit_return_uluna:None,
         new_extra_stake_secs:None,new_unbonding_secs:None,new_validator:None,new_next_draw_at:None};
     assert!(app.migrate_contract(admin.clone(),p.clone(),&migration,principal_id).is_err());
-    let secret=Binary::from(vec![77u8;64]);
+
     let env=Env{block:app.block_info(),transaction:None,contract:cosmwasm_std::ContractInfo{address:p.clone()}};
-    let commitment=Binary::from(entropy_digest(b"HunterPass/commit/v1",&env,1,alice.as_str(),secret.as_slice()).to_vec());
-    let acc=entropy_digest(b"HunterPass/contribution/v1",&env,1,alice.as_str(),secret.as_slice());
-    let seed=pool_seed(&env,&EntropyPool{week:1,committed:1,revealed:1,accumulator:acc});
-    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::CommitEntropy{commitment},&[]).unwrap();
+    let mut anchor=mock_anchor(&env,DRAW);
+    anchor.prior_height=env.block.height+2;
+    let seed=block_seed(&env,1,&anchor);
     let (output,proof)=vdf::prove(&seed);
     let numbers=sample_six(vdf::verify(&seed,&output,&proof).unwrap()).unwrap();
+    println!("EXAMPLE height={} hash={} seed={} steps={} output_digest={} numbers={:?}",anchor.prior_height,hex::encode(anchor.prior_hash.as_slice()),hex::encode(seed),vdf::STEPS,hex::encode(derive_randomness(output.as_slice())),numbers);
     let other=if numbers==[1,2,3,4,5,6]{[1,2,3,4,5,7]}else{[1,2,3,4,5,6]};
     for (owner,nums) in [(&alice,numbers),(&bob,numbers),(&alice,numbers),(&bob,other)] {
         app.execute_contract(owner.clone(),p.clone(),&ExecuteMsg::MintPass{numbers:nums},&coins(DEFAULT_ENTRY_DEPOSIT_ULUNA,"uluna")).unwrap();
@@ -124,7 +135,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     };
     let reward=|app:&cw_multi_test::App| -> Uint128 {app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetRewardReserve{}).unwrap()};
     assert_eq!(vault_data(&app).available_amp_luna,Uint128::new(100_000_001));
-    assert_eq!(balance(&app,&Addr::unchecked(FEE)),Uint128::zero());
+    assert_eq!(balance(&app,&Addr::unchecked(wallet)),Uint128::zero());
     app.update_block(|b|{b.time=b.time.plus_seconds(DAY_SECS);b.height+=1;});
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::HarvestRewards{},&[]).unwrap();
     let earned=reward(&app);assert!(!earned.is_zero());
@@ -145,25 +156,37 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     let pot=Uint128::new(100_000_001)+gross-fee;
     assert_eq!(reward(&app),Uint128::zero());
     assert_eq!(vault_data(&app).available_amp_luna,pot);
-    assert_eq!(balance(&app,&Addr::unchecked(FEE)),fee);
+    assert_eq!(balance(&app,&Addr::unchecked(wallet)),fee);
     assert_eq!(balance(&app,&p),pot);
+    assert_eq!(vault_data(&app).protocol_fee_recipient,wallet);
+    if wallet!=FEE {
+        assert!(!fee.is_zero());
+        assert_eq!(balance(&app,&Addr::unchecked(FEE)),Uint128::zero());
+    }
+    println!("STRESS apr={} earned={} bounty={} fee_amp={} pot_amp={}",apr,earned,retained,fee,pot);
     app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS);b.height+=1;});
-    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).is_err());
-    app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::RevealEntropy{secret},&[]).unwrap();
-    // A cutoff-eligible NFT can burn before StartDraw without losing its frozen prize right.
+    assert!(app.wasm_sudo(p.clone(), &anchor).is_err());
+
+    // A cutoff-eligible NFT can burn before the callback without losing its frozen prize right.
     app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::BurnPass{token_id:1},&[]).unwrap();
-    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS+REVEAL_WINDOW_SECS);b.height+=1;});
-    app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).unwrap();
+    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW);b.height+=1;});
+    for invalid in [
+        SudoMsg{prior_time:DRAW,..anchor.clone()}, SudoMsg{next_time:DRAW-1,..anchor.clone()},
+        SudoMsg{prior_hash:Binary::from(vec![0;32]),..anchor.clone()},
+        SudoMsg{prior_height:app.block_info().height,..anchor.clone()},
+        SudoMsg{scheduled_at:DRAW+1,..anchor.clone()},
+    ] {assert!(app.wasm_sudo(p.clone(), &invalid).is_err());}
+    app.wasm_sudo(p.clone(), &anchor).unwrap();
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     let challenge:Option<VdfChallenge>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfChallenge{}).unwrap();
     let challenge=challenge.unwrap();
     assert_eq!(challenge.seed.as_slice(),&seed);
-    assert_eq!(challenge.revealed,1);
+    assert_eq!(challenge.anchor,anchor);
     // The VDF worker can be offline indefinitely: new matching NFTs cannot enter the frozen round.
     app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW+MINT_CLOSE_AFTER_SECS);b.height+=1;});
     app.execute_contract(bob.clone(),p.clone(),&ExecuteMsg::MintPass{numbers},&coins(DEFAULT_ENTRY_DEPOSIT_ULUNA,"uluna")).unwrap();
     app.execute_contract(bob.clone(),p.clone(),&ExecuteMsg::TransferNft{recipient:alice.to_string(),token_id:"2".into()},&[]).unwrap();
-    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::StartDraw{},&[]).is_err());
+    assert!(app.wasm_sudo(p.clone(), &anchor).is_err());
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{output:Binary::from(vec![0u8;256]),proof:proof.clone()},&[]).is_err());
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     assert_eq!(bounty(&app),retained);
@@ -189,6 +212,9 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:1},&[]).unwrap();
     assert_eq!(app.wrap().query_balance(alice.clone(),"uluna").unwrap().amount,alice_before+Uint128::new(180_000_000));
     assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:1},&[]).is_err());
+    assert_eq!(balance(&app,&p),pot);
+    assert_eq!(vault_data(&app).reserved_amp_luna,pot);
+    assert_eq!(bounty(&app),retained);
     let still_pending:Option<VdfChallenge>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfChallenge{}).unwrap();
     assert_eq!(still_pending.unwrap().seed.as_slice(),&seed);
     let keeper_before=app.wrap().query_balance(keeper.clone(),"uluna").unwrap().amount;
@@ -198,10 +224,17 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
     assert_eq!(bounty(&app),Uint128::zero());
     assert!(app.execute_contract(keeper.clone(),p.clone(),&resolve,&[]).is_err());
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::SyncDonations{},&[]).is_err());
+    let native_before_payout=app.wrap().query_balance(p.clone(),"uluna").unwrap().amount;
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessPayouts{},&[]).unwrap();
     let share=Uint128::new(pot.u128()/2);
+    assert_eq!(app.wrap().query_balance(p.clone(),"uluna").unwrap().amount,native_before_payout);
+    assert_eq!(balance(&app,&Addr::unchecked(wallet)),fee);
     assert_eq!(balance(&app,&alice),share);
     assert_eq!(balance(&app,&bob),share);
+    let history:Vec<NumberDraw>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetRecentNumberDraws{limit:Some(1)}).unwrap();
+    assert_eq!(history[0].challenge,challenge);
+    assert_eq!(history[0].numbers,[3,12,16,26,47,51]);
+    assert_eq!(hex::encode(history[0].draw_seed.as_slice()),"4f5066c7da7d6896ef90412231060ce4be713b627247d3db0a231056ed9c00e1");
     let paid:WinnerReceiptPage=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetWinnerReceipts{week:1,start_after:None,limit:Some(1)}).unwrap();
     assert_eq!(paid.receipts.len(),1);
     assert_eq!(paid.receipts[0].amount_amp,share);
@@ -255,6 +288,7 @@ fn validator_only_manager_moves_bonded_pool_without_touching_exits_or_wallets() 
     app.update_block(|b|{b.chain_id="hunter-pass-local".into();b.time=Timestamp::from_seconds(start);});
     let code=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_reply(reply).with_migrate(migrate)));
     let p=app.instantiate_contract(code,admin.clone(),&InstantiateMsg {
+        protocol_fee_recipient:FEE.into(),
         admin:Some(admin.to_string()),validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
     },&[],"immutable",None).unwrap();

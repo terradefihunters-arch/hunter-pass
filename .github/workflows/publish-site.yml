@@ -46,7 +46,7 @@ jobs:
                       self.ids.add(a["id"])
           site=Site()
           site.feed(Path("index.html").read_text())
-          assert {"history","weekly-results","more-draws","active-nfts","stake","jackpot","entropy-copy","entropy-paste","passes"} <= site.ids
+          assert {"history","weekly-results","more-draws","active-nfts","stake","jackpot","entropy-phase","entropy-counts","passes"} <= site.ids
           assert 'id="contract-title"' not in Path("index.html").read_text()
           assert Path("index.html").read_text().index('id="weekly-results"') < Path("index.html").read_text().index('id="rules"')
           PY

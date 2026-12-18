@@ -3,7 +3,7 @@ export const LONG_STEPS=4294967296;
 export function assert(ok,msg){if(!ok)throw Error(msg)}
 export function uint(x){assert((typeof x==="string"&&/^\d+$/.test(x))||(typeof x==="number"&&Number.isSafeInteger(x)&&x>=0),"Invalid unsigned integer");const n=Number(x);assert(Number.isSafeInteger(n)&&n>=0,"Unsafe integer");return n}
 export function checkChallenge(c,week){
- assert(c&&uint(c.week)===week&&uint(c.steps)===LONG_STEPS&&uint(c.revealed)>0,"Invalid fixed challenge");
+ assert(c&&uint(c.week)===week&&uint(c.steps)===LONG_STEPS&&c.anchor&&Buffer.from(c.anchor.prior_hash,"base64").length===32,"Invalid fixed challenge");
  const b=Buffer.from(c.seed||"","base64");assert(b.length===32&&b.toString("base64")===c.seed,"Invalid seed");
  return c;
 }
@@ -15,19 +15,17 @@ export async function runKeeper({read,send,prove,mode="draw",log=()=>{}}){
  if(mode==="daily"){
    await send({process_due_unstakes:{limit:50}},week);d=await read();
    if(uint(d.state.week)!==week)return "week advanced";
-   if(!d.state.pending&&d.now<uint(d.state.commit_end)){
+   if(!d.state.pending&&d.now<uint(d.state.cutoff)){
      await send({harvest_rewards:{}},week);d=await read();
      if(uint(d.state.week)!==week)return "week advanced";
-     if(!d.state.pending&&d.now<uint(d.state.commit_end))await send({convert_rewards:{}},week);
+     if(!d.state.pending&&d.now<uint(d.state.cutoff))await send({convert_rewards:{}},week);
      d=await read();
    }
  }
  if(uint(d.state.week)!==week)return "week advanced";
  if(!d.payout&&!d.challenge){
    if(d.state.pending)throw Error("Inconsistent pending state");
-   if(d.now<uint(d.state.reveal_end))return "waiting for reveal deadline";
-   await send({start_draw:{}},week);d=await read();
-   if(uint(d.state.week)!==week)return "no eligible draw; week advanced";
+   return "waiting for chain anchor";
  }
  if(!d.payout){
    const c=checkChallenge(d.challenge,week);

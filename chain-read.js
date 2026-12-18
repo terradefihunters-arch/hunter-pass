@@ -9,7 +9,7 @@ const DEPLOYMENT=Object.freeze({
   lcd:"https://phoenix-lcd.terra.dev",
   principal:null,
   ampToken:"terra1ecgazyd0waaj3g7l9cmy5gulhxkps2gmxu9ghducvuypjq68mq2s5lvsct",
-  feeRecipient:"terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y"
+  feeRecipient:null
 });
 function assert(ok,message){if(!ok)throw Error(message)}
 function terraAddress(value,contract=false){
@@ -37,7 +37,7 @@ function encode(msg){
   return encodeURIComponent(out);
 }
 function makeReader(config,fetcher){
-  function configured(){return terraAddress(config.principal,true)}
+  function configured(){return terraAddress(config.principal,true)&&terraAddress(config.feeRecipient)&&config.feeRecipient.length===44}
   async function get(path){
     const response=await fetcher(config.lcd+path,{signal:AbortSignal.timeout(12000),cache:"no-store",credentials:"omit",referrerPolicy:"no-referrer"});
     assert(response.ok,"Terra LCD request failed");return response.json();
@@ -230,7 +230,7 @@ function mount(win,doc,reader=makeReader(DEPLOYMENT,win.fetch.bind(win))){
     set("jackpot",units(uint(d.vault.available_amp_luna)+uint(d.vault.reserved_amp_luna)));
     set("stake",units(d.cfg.total_staked_uluna));set("active-nfts",uint(d.counts.active).toLocaleString("en-US"));
     clock={blockTime:d.blockTime,observedAt:win.performance.now(),next:smallUint(d.status.next_draw_at),pending:!!d.status.pending_draw};tick();
-    set("payout-status",d.payout?"Payout batches: "+d.payout.processed+" / "+d.payout.winner_count:d.status.pending_draw?"Awaiting commit-reveal VDF proof":"");
+    set("payout-status",d.payout?"Payout batches: "+d.payout.processed+" / "+d.payout.winner_count:d.status.pending_draw?"Awaiting block VDF proof":"");
     const newest=d.history.length?smallUint(d.history[0].week):0;
     if(historyHead!==newest&&!historyBusy){historyGeneration++;historyCursor=null;loadHistory(false);}
     set("chain-status","Phoenix-1 · On-chain read-only · "+new Date(d.blockTime).toISOString().slice(11,19)+" UTC");

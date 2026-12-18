@@ -17,7 +17,7 @@ export function microAmount(value){
 function tokenId(id){requireValue(typeof id==="string"&&/^[1-9]\d{0,15}$/.test(id)&&Number.isSafeInteger(Number(id)),"Invalid NFT id.");return Number(id)}
 function sortedNumbers(numbers){requireValue(Array.isArray(numbers)&&numbers.length===6&&new Set(numbers).size===6&&numbers.every(n=>Number.isInteger(n)&&n>=1&&n<=53),"Choose six different numbers from 1 to 53.");return [...numbers].sort((a,b)=>a-b)}
 export function transactionMessage(kind,input,config){
-  requireValue(config?.chainId===CHAIN&&config.ampToken===AMP&&config.feeRecipient===FEE&&config.principal,"Incorrect deployment configuration.");
+  requireValue(config?.chainId===CHAIN&&config.ampToken===AMP&&/^terra1[023456789acdefghjklmnpqrstuvwxyz]{38}$/.test(config.feeRecipient||"")&&config.principal,"Incorrect deployment configuration.");
   switch(kind){
     case "mint":return {contract:config.principal,msg:{mint_pass:{numbers:sortedNumbers(input.numbers)}},funds:[{denom:"uluna",amount:"100000000"}]};
     case "burn":return {contract:config.principal,msg:{burn_pass:{token_id:tokenId(input.id)}},funds:[]};
