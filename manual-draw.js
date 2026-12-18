@@ -17,7 +17,8 @@ async function commitment(cfg,week,who,secret){return new Uint8Array(await crypt
 function enabled(cfg){return RELEASE.enabled===true&&root.HunterChain.terraAddress(cfg.principal,true)&&typeof RELEASE.rpc==="string"&&RELEASE.rpc.startsWith("https://")&&typeof RELEASE.gasPrice==="string"&&/^\d+(\.\d+)?uluna$/.test(RELEASE.gasPrice)&&Number.isSafeInteger(RELEASE.codeId)&&RELEASE.codeId>0&&/^[a-f0-9]{64}$/.test(RELEASE.checksum||"")}
 function mount(){
   const cfg=root.HunterChain.DEPLOYMENT;
-  const status=msg=>{$("manual-draw-status").textContent=msg};
+  let donationActive=false;
+  const status=msg=>{$(donationActive?"stake-status":"manual-draw-status").textContent=msg};
   const controls=["entropy-commit","entropy-reveal","manual-draw","proof-submit","manual-harvest","manual-convert","manual-unstake"];
   let busy=false, live=null, worker=null;
   function compute(challenge){return new Promise((resolve,reject)=>{
@@ -37,6 +38,7 @@ function mount(){
   function update(){
     const e=enabled(cfg)&&!busy;
     for(const id of controls)$(id).disabled=!e;
+    $("stake-amount").disabled=$("stake-submit").disabled=!e;
     if(!e)return;
     if(live){const t=live.now,s=live.state;
       $("entropy-commit").disabled=s.pending||t>=Number(s.commit_end);
@@ -60,7 +62,7 @@ function mount(){
     update();
   }
   async function run(action){
-    if(busy||!enabled(cfg))return;busy=true;update();let client,submitted=false;
+    if(busy||!enabled(cfg))return;busy=true;donationActive=action==="stakeDonation";update();let client,submitted=false;
     try{
       const k=root.keplr;assert(k,"Connect Keplr first.");
       await k.enable(cfg.chainId);const account=(await k.getKey(cfg.chainId)).bech32Address;
@@ -72,6 +74,21 @@ function mount(){
       assert(await client.getChainId()===cfg.chainId,"Wrong chain");
       const ci=await client.getContract(cfg.principal),code=await client.getCodeDetails(ci.codeId);
       assert(!ci.admin&&ci.codeId===RELEASE.codeId&&String(code.checksum).toLowerCase()===RELEASE.checksum,"Unreviewed contract or migration admin present");
+      if(donationActive){
+        const {transactionMessage}=await import("./frontend/transactions.mjs");
+        const amount=$("stake-amount").value.trim();
+        const request=transactionMessage("stakeDonation",{amount},cfg);
+        await root.HunterChain.makeReader(cfg,root.fetch.bind(root)).publicData();
+        assert(root.confirm("Permanently stake "+amount+" LUNA via "+cfg.principal+" on Terra phoenix-1? No NFT or refund. Network gas is separate."),"Cancelled");
+        assert((await k.getKey(cfg.chainId)).bech32Address===account,"Wallet changed");
+        status("Review the donation in Keplr.");submitted=true;
+        const result=await client.execute(account,request.contract,request.msg,"auto",undefined,request.funds);
+        assert(/^[a-fA-F0-9]{64}$/.test(result.transactionHash||""),"Transaction hash unavailable");
+        $("stake-amount").value="";
+        status("Staked "+amount+" LUNA. Transaction: "+result.transactionHash);
+        $("chain-refresh").click();
+        return;
+      }
       let d=await query(client);render(d);const s=d.state;
       const backupKey=key(s.week,account);let msg,label;
       async function send(message){
@@ -144,7 +161,7 @@ function mount(){
       if(action==="reveal"){$("entropy-number").value="";$("entropy-repeat").value="";$("entropy-salt").value="";localStorage.removeItem(backupKey);}status("Confirmed: "+tx.transactionHash);
       render(await query(client));$("chain-refresh").click();
     }catch(e){status((submitted?"Check chain before retrying: ":"Not submitted: ")+String(e?.message||e).slice(0,300))}
-    finally{if(client)client.disconnect();busy=false;update()}
+    finally{donationActive=false;busy=false;update();if(client)client.disconnect()}
   }
   $("entropy-generate").onclick=()=>{$("entropy-number").value=BigInt("0x"+hex(crypto.getRandomValues(new Uint8Array(32)))).toString();if(!$("entropy-salt").value)$("entropy-salt").value=hex(crypto.getRandomValues(new Uint8Array(64)));status("Random number ready. Copy and save privately.");};
   $("entropy-show").onclick=()=>{const show=$("entropy-number").type==="password";$("entropy-number").type=show?"text":"password";$("entropy-repeat").type=show?"text":"password";$("entropy-show").textContent=show?"Hide":"Show"};
@@ -153,6 +170,8 @@ function mount(){
   $("entropy-copy-salt").onclick=()=>copyPrivate("entropy-salt");
   $("entropy-paste").onclick=async()=>{try{const value=(await navigator.clipboard.readText()).trim();assert(/^\d{1,256}$/.test(value),"Not a valid number");$("entropy-repeat").value=value;status("Number pasted.");}catch(e){$("entropy-repeat").focus();status("Paste your number manually.");}};
 
+  $("donate-stake").onsubmit=event=>{event.preventDefault();return run("stakeDonation")};
+  if(enabled(cfg))$("stake-status").textContent="Review and approve the permanent donation in Keplr.";
   $("entropy-refresh").onclick=()=>run("refresh");
   for(const [id,a] of [["entropy-commit","commit"],["entropy-reveal","reveal"],["manual-draw","start"],["proof-submit","proof"],["manual-harvest","harvest"],["manual-convert","convert"],["manual-unstake","unstake"]])$(id).onclick=()=>run(a);
   $("entropy-refresh").disabled=!enabled(cfg);
