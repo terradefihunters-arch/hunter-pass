@@ -17,36 +17,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # 2. Rust bağımlılıklarını hazırla
-      - name: Prepare Rust dependencies
+      - name: Install pinned Rust and WebAssembly sources
+        run: rustup toolchain install 1.85.1 --profile minimal --target wasm32-unknown-unknown --component rust-src
+
+      - name: Run contract tests against the committed lockfile
         working-directory: contracts
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cargo generate-lockfile
-
-          cargo update -p base64ct --precise 1.7.3
-
-          cargo update -p zeroize --precise 1.8.2
-
-          echo "Checking dependency versions..."
-
-          cargo tree -i base64ct
-          cargo tree -i zeroize
-
-      # 3. Derleme öncesi birim testlerini çalıştır
-      - name: Run contract unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          docker run --rm \
-            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
-            --workdir /code \
-            --entrypoint cargo \
-            cosmwasm/optimizer:0.16.0 \
-            test --locked
+        run: cargo +1.85.1 test --locked
 
       - name: Verify native VDF prover with independent short test vector
         shell: bash
@@ -85,15 +61,9 @@ jobs:
           print('Native and browser short proof vectors and negative tests passed; full long proof is not run in CI.')
           PY
 
-      # 4. CosmWasm sözleşmesini derle ve optimize et
-      - name: Build and optimize hunter_pass.wasm
+      - name: Build size-checked development WASM
         shell: bash
-        run: |
-          set -euo pipefail
-
-          docker run --rm \
-            --mount type=bind,source="${GITHUB_WORKSPACE}/contracts",target=/code \
-            cosmwasm/optimizer:0.16.0
+        run: bash scripts/build-size-wasm.sh
 
       # 5. WASM dosyasının oluştuğunu kontrol et
       - name: Verify WASM artifact

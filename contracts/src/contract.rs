@@ -792,7 +792,7 @@ pub fn instantiate(
                 minter: env.contract.address.to_string(),
             },
         )
-        .map_err(|err| StdError::generic_err(format!("CW721 init failed: {err}")))?;
+        .map_err(|_| StdError::generic_err("CW721 initialization failed"))?;
 
     let mut response = Response::new()
         .add_attribute("action", "instantiate")
@@ -960,7 +960,7 @@ fn execute_cw721_action(
     }
     nft_contract()
         .execute(deps, env, info, msg)
-        .map_err(|err| StdError::generic_err(format!("CW721: {err}")))
+        .map_err(|_| StdError::generic_err("CW721 failed"))
 }
 
 /// 1. MINT PASS: Giris tutarini alir, validatore stake eder, NFT mint eder ve vadesi dolan 7. gun unstake'leri tetikler
@@ -1008,7 +1008,7 @@ fn execute_mint_pass(mut deps: DepsMut, env: Env, info: MessageInfo, numbers: [u
             None,
             Some(metadata.clone()),
         )
-        .map_err(|err| StdError::generic_err(format!("CW721 mint: {err}")))?;
+        .map_err(|_| StdError::generic_err("CW721 mint failed"))?;
     PASS_METADATA.save(deps.storage, token_id, &metadata)?;
     let combo = combination_key(numbers)?;
     if let Some(snapshot)=freeze_if_due(deps.storage,&config,env.block.time.seconds())?{freeze_combo(deps.storage,&snapshot,combo)?;}
@@ -1103,7 +1103,7 @@ fn execute_burn_pass(
     }
     nft_contract()
         .burn(deps.branch(), env.clone(), info.clone(), token_id.to_string())
-        .map_err(|err| StdError::generic_err(format!("CW721 burn: {err}")))?;
+        .map_err(|_| StdError::generic_err("CW721 burn failed"))?;
     ACTIVE_TOKENS.remove(deps.storage, token_id);
     MATCHING_NFTS.remove(deps.storage, (combo, token_id));
     let remaining = COMBINATION_COUNTS.load(deps.storage, combo)?.checked_sub(1)

@@ -1,7 +1,7 @@
 # Hunter Pass • experimental three-block Terra verifier
 
 This branch requires a fresh instantiation. Do not migrate a live contract. Phoenix-1 execution and wallet signing remain disabled. The hosted browser demo uses independent simulated draws.
-The current full WASM exceeds the stock store-code size cap. See [the gas and size report](research/terra-gas/README.md); do not use this development build for deployment.
+The compact full development WASM measured 811,213 uncompressed bytes, below the 819,200-byte reference limit. The [pinned build and gas notes](research/terra-gas/README.md) explain the reproduction. A passing size check does not authorize live deployment.
 
 ## Authenticated draw inputs
 

@@ -14,4 +14,15 @@ The probe compiles the same Rust light-client verification module and uses the C
 
 ## Full Hunter Pass size gate
 
-The locally size-optimized complete contract, including the existing NFT/position accounting, measured **918,796 bytes uncompressed** with Rust size optimization and Binaryen 123 `-Oz --converge --merge-similar-functions`. It exceeds the stock wasmd v0.54.12 store-code bound of **819,200 bytes**; gzip does not avoid the decompression cap. Do not release this build. Reduce the complete contract's wire/serialization footprint and re-check the actual optimized release artifact before merging or planning a live rehearsal. Preserve the single-contract architecture unless the owner explicitly chooses otherwise.
+From the repository root, install Rust 1.85.1 with the wasm32-unknown-unknown target
+and matching rust-src, then run `bash scripts/build-size-wasm.sh`. The script
+uses pinned Rust/Binaryen versions, rebuilds Rust's standard library for size,
+and fails if the actual uncompressed artifact exceeds 819,200 bytes.
+
+The final development build measured **811,213 bytes**, 7,987 bytes under the bound.
+With the compact compiler profile the identical real-header gas fixture also passed,
+including rejection of reordered headers (4,340,438,950 raw VM gas, not a Terra transaction quote).
+The contract still contains the same three-block consensus verification, trust
+threshold and VDF. Only compiler size options and CW721 error text changed.
+Phoenix-1 and live keeper signing were not enabled; run an audited integrated
+rehearsal before considering live deployment.
