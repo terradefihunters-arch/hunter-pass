@@ -61,7 +61,7 @@ async function send(msg,week){
  console.log(keys[0],"week",week,"tx",tx.transactionHash);
 }
 async function prove(c){
- const path=fileURLToPath(new URL("../manual/hunter_vdf",import.meta.url));
+ const path=fileURLToPath(new URL("./manual/hunter_vdf",import.meta.url));
  const {stdout}=await exec(path,[Buffer.from(c.seed,"base64").toString("hex"),String(c.steps)],{timeout:5*60*60*1000,maxBuffer:128*1024,env:{PATH:"/usr/bin:/bin"}});
  const lines=stdout.trim().split(/\r?\n/);
  assert(lines.length===33&&lines.every(v=>/^[0-9a-f]{512}$/.test(v)),"Invalid native proof");

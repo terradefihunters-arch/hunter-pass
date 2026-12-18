@@ -22,7 +22,7 @@ jobs:
 
       - name: Build size-checked development WASM
         shell: bash
-        run: bash scripts/build-size-wasm.sh
+        run: bash contracts/build.sh
 
       # 5. WASM dosyasının oluştuğunu kontrol et
       - name: Verify WASM artifact

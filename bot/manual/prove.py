@@ -8,7 +8,7 @@ from hashlib import sha256
 
 def main():
     if len(sys.argv)!=2:
-        raise SystemExit("Usage: python3 manual/prove.py challenge.json > proof.json")
+        raise SystemExit("Usage: python3 bot/manual/prove.py challenge.json > proof.json")
     challenge=json.loads(Path(sys.argv[1]).read_text())
     seed=base64.b64decode(challenge["seed"],validate=True)
     week=int(challenge["week"]); steps=int(challenge["steps"])

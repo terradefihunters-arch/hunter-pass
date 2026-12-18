@@ -15,7 +15,7 @@ The compact full development WASM measured 811,213 uncompressed bytes, below the
 
 ## One-time fee wallet
 
-Set the required protocol_fee_recipient field in the instantiate JSON to your own public 20-byte Terra account address. There is no fallback. Verify wallet control separately. A correct checksum does not prove ownership. No manager method can change the recipient. Before a reviewed release, pin the exact same address in chain-read.js as DEPLOYMENT.feeRecipient. Keep validator and admin configuration separate.
+Set the required protocol_fee_recipient field in the instantiate JSON to your own public 20-byte Terra account address. There is no fallback. Verify wallet control separately. A correct checksum does not prove ownership. No manager method can change the recipient. Before a reviewed release, pin the exact same address in site/chain-read.js as DEPLOYMENT.feeRecipient. Keep validator and admin configuration separate.
 
 After converting verified staking rewards, 10% of the resulting ampLUNA (rounded down to whole micro-units) goes to the protocol wallet and the remainder to the jackpot. No proof submission reward or native reserve is retained. The submitter pays normal network gas. Direct LUNA stake donations remain permanent principal.
 
@@ -25,6 +25,6 @@ The contract has one account. Native matured principal and verified native rewar
 
 ## Build the single development WASM
 
-Install Rust 1.85.1 with the `wasm32-unknown-unknown` target and `rust-src`, plus Node.js 22+. From the repository root run `bash scripts/build-size-wasm.sh`. It produces `contracts/artifacts/hunter_pass.wasm`, checks the uncompressed size, and prints a SHA-256 checksum. The GitHub build also packages this single artifact and checksum.
+Install Rust 1.85.1 with the `wasm32-unknown-unknown` target and `rust-src`, plus Node.js 22+. From the repository root run `bash contracts/build.sh`. It produces `contracts/artifacts/hunter_pass.wasm`, checks the uncompressed size, and prints a SHA-256 checksum. The GitHub build also packages this single artifact and checksum.
 
 The former automated tests and experimental research are preserved in the [archived review revision](https://github.com/terradefihunters-arch/hunter-pass/tree/0a6651251cc26ec3bbded25e876d457521900ec0), not in current main. The [archived GitHub build](https://github.com/terradefihunters-arch/hunter-pass/actions/runs/50284022015) passed 32 tests on that earlier source. Neither that build nor this size check is permission to deploy to Phoenix-1 or enable keeper signing.
