@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {runKeeper,LONG_STEPS} from "./keeper-core.mjs";
-const blocks=Array.from({length:5},(_,i)=>({height:10+i,time:100+i,hash:Buffer.alloc(32,77+i).toString("base64")}));
+const blocks=Array.from({length:3},(_,i)=>({height:10+i,time:100+i,hash:Buffer.alloc(32,77+i).toString("base64")}));
 const c={week:1,seed:Buffer.alloc(32,7).toString("base64"),steps:LONG_STEPS,anchor:{blocks}};
 const v=Buffer.alloc(256,8).toString("base64"),proof={output:v,proof:Array(32).fill(v)};
 function fixture({now=7300,pending=false,payout=null}={}){
@@ -14,7 +14,7 @@ function fixture({now=7300,pending=false,payout=null}={}){
  if(k==="process_payouts")advance();
  }};
 }
-test("waits for the native five-block anchor without a transaction",async()=>{const f=fixture();assert.equal(await runKeeper(f),"waiting for chain anchor");assert.deepEqual(f.calls,[])});
+test("waits for the native three-block anchor without a transaction",async()=>{const f=fixture();assert.equal(await runKeeper(f),"waiting for chain anchor");assert.deepEqual(f.calls,[])});
 test("does not settle early even when anchored",async()=>{const f=fixture({now:7299,pending:true});assert.equal(await runKeeper(f),"waiting for settlement time");assert.deepEqual(f.calls,[])});
 test("proof and payout on the same week",async()=>{const f=fixture({pending:true});assert.equal(await runKeeper(f),"draw settled");assert.deepEqual(f.calls,["prove","resolve_draw","process_payouts"])});
 test("resumes payout without a new proof",async()=>{const f=fixture({pending:true,payout:{week:1}});await runKeeper(f);assert.deepEqual(f.calls,["process_payouts"])});

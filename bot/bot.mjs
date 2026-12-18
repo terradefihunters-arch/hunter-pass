@@ -4,6 +4,7 @@ import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {fileURLToPath} from "node:url";
 import {runKeeper,assert,uint,validateProof} from "./keeper-core.mjs";
+import {makeTerraProofReader,terraRpc} from "./terra-proof.mjs";
 const exec=promisify(execFile);
 const cfg=process.env;
 const mode=cfg.KEEPER_MODE||"draw";
@@ -26,7 +27,8 @@ const gasPrice=GasPrice.fromString(GAS_PRICE);
 const client=await SigningCosmWasmClient.connectWithSigner(RPC_URL,wallet,{gasPrice});
 const query=m=>client.queryContractSmart(CONTRACT_ADDRESS,m);
 let spent=0n;
-const allowed=new Set(["resolve_draw","process_payouts","process_due_unstakes","harvest_rewards","convert_rewards"]);
+const reader=makeTerraProofReader(terraRpc(cfg.PROOF_RPC_URLS?.split(",").map(s=>s.trim()).filter(Boolean)));
+const allowed=new Set(["advance_terra_header","submit_draw_headers","resolve_draw","process_payouts","process_due_unstakes","harvest_rewards","convert_rewards"]);
 async function verify(){
  assert(await client.getChainId()==="phoenix-1","Wrong network");
  const ci=await client.getContract(CONTRACT_ADDRESS),code=await client.getCodeDetails(ci.codeId),config=await query({get_config:{}});
@@ -43,6 +45,7 @@ async function send(msg,week){
  const keys=Object.keys(msg);assert(keys.length===1&&allowed.has(keys[0]),"Operation is not allowlisted");
  await verify();const d=await read();
  assert(uint(d.state.week)===week,"Week changed");
+ if(keys[0]==="submit_draw_headers")assert(!d.state.pending&&d.now>=uint(d.state.cutoff),"Draw is not open for headers");
  if(keys[0]==="convert_rewards")assert(!d.state.pending&&d.now<uint(d.state.cutoff),"Conversion cutoff passed");
  if(keys[0]==="resolve_draw")assert(d.challenge&&!d.payout&&uint(d.challenge.week)===week&&d.now>=uint(d.state.scheduled_at),"No matching challenge open for settlement");
  if(keys[0]==="process_payouts")assert(d.payout&&uint(d.payout.week)===week,"No matching payout");
@@ -65,6 +68,17 @@ async function prove(c){
  const [output,...proof]=lines.map(v=>Buffer.from(v,"hex").toString("base64"));
  return validateProof({output,proof});
 }
-try{await verify();console.log(await runKeeper({read,send,prove,mode,log:console.log}));}
+async function anchorOrRefresh(){
+ const d=await read(), checkpoint=await query({get_trusted_terra_header:{}});
+ assert(checkpoint,"No initial Terra checkpoint");
+ if(d.now>=uint(d.state.cutoff)&&!d.state.pending&&!d.challenge){
+   const m=await reader.draw(checkpoint,uint(d.state.cutoff));
+   if(m)await send(m,uint(d.state.week));
+ }else if(mode==="daily"&&d.now<uint(d.state.cutoff)){
+   const m=await reader.advance(checkpoint,uint(d.state.cutoff));
+   if(m)await send(m,uint(d.state.week));
+ }
+}
+try{await verify();await anchorOrRefresh();console.log(await runKeeper({read,send,prove,mode,log:console.log}));}
 catch(e){console.error("Keeper stopped:",String(e?.message||e).slice(0,300));process.exitCode=1;}
 finally{client.disconnect();}

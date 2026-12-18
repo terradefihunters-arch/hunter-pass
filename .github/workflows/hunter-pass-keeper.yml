@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           node --check bot/bot.mjs
-          node --test bot/keeper.test.mjs
+          node --test bot/*.test.mjs
           HUNTER_PASS_LIVE=false node bot/bot.mjs
           cc -O3 -Wall -Wextra manual/hunter_vdf.c -o /tmp/hunter_vdf -lcrypto
       - name: Prepare dependency lock for review
@@ -52,7 +52,7 @@ jobs:
           if-no-files-found: error
   keeper:
     needs: check
-    if: ${{ github.ref == 'refs/heads/main' && vars.HUNTER_PASS_FIVE_BLOCK_LIVE == 'true' && vars.HUNTER_PASS_LIVE == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'prepare')) }}
+    if: ${{ github.ref == 'refs/heads/main' && vars.HUNTER_PASS_TERRA_HEADERS_LIVE == 'true' && vars.HUNTER_PASS_LIVE == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'prepare')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     environment: hunter-pass-production
@@ -75,7 +75,7 @@ jobs:
         run: |
           test -f package-lock.json
           npm ci --ignore-scripts --no-audit --no-fund
-          node --test keeper.test.mjs
+          node --test *.test.mjs
       - name: Compile native prover
         run: cc -O3 -Wall -Wextra manual/hunter_vdf.c -o manual/hunter_vdf -lcrypto
       - name: Run permissionless keeper

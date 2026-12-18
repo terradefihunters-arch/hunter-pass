@@ -9,7 +9,7 @@ function pow(x,r){let y=1n;while(r){if(r&1n)y=y*x%N;x=x*x%N;r>>=1n}return y}
 function base64(x){return btoa(String.fromCharCode(...bytes(x,WIDTH)))}
 async function prove(challenge,notify=()=>{},test=false){
  const seed=Uint8Array.from(atob(challenge.seed),c=>c.charCodeAt(0)),steps=Number(challenge.steps);
- if(seed.length!==32||steps!==(test?65536:LONG)||!Array.isArray(challenge.anchor?.blocks)||challenge.anchor.blocks.length!==5||!challenge.anchor.blocks.every(b=>typeof b.hash==="string"&&atob(b.hash).length===32))throw Error("Invalid challenge");
+ if(seed.length!==32||steps!==(test?65536:LONG)||!Array.isArray(challenge.anchor?.blocks)||challenge.anchor.blocks.length!==3||!challenge.anchor.blocks.every(b=>typeof b.hash==="string"&&atob(b.hash).length===32))throw Error("Invalid challenge");
  let x=int(seed);x=x*x%N;if(x<=1n)throw Error("Invalid seed");
  let completed=0,last=0;const total=steps+steps/2-1;
  function square(x,n){for(let i=0;i<n;i++){x=x*x%N;if((i&65535)===65535){completed+=65536;const now=Date.now();if(now-last>2000){last=now;notify(Math.min(99,Math.floor(completed*100/total)))}}}completed+=n%65536;return x}

@@ -14,6 +14,9 @@ use cw721_base::{
     QueryMsg as Cw721BaseQueryMsg,
 };
 mod vdf;
+mod terra_headers;
+use terra_headers::HeaderProof;
+use tendermint::block::Header;
 use vdf::hash as derive_randomness;
 use serde::{Deserialize, Serialize};
 
@@ -85,8 +88,7 @@ fn ensure_entries_open(now: u64, _next_draw_at: u64, _pending: bool) -> StdResul
     }
     Ok(())
 }
-// The consensus host must authenticate the predecessor and all five headers.
-// This is never a wallet- or manager-supplied input.
+// Draw metadata derived only from authenticated headers on the deployable path.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AnchorBlock {
     pub height: u64,
@@ -98,13 +100,14 @@ pub struct SudoMsg {
     pub scheduled_at: u64,
     pub prior_height: u64,
     pub prior_time: u64,
-    pub blocks: [AnchorBlock; 5],
+    pub blocks: [AnchorBlock; 3],
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct VdfChallenge {
     pub week: u64, pub seed: Binary, pub steps: u64, pub anchor: SudoMsg,
 }
-const VDF_CHALLENGE: Item<VdfChallenge> = Item::new("block_vdf_challenge_v3");
+const VDF_CHALLENGE: Item<VdfChallenge> = Item::new("block_vdf_challenge_v4");
+const TRUSTED_HEADER: Item<Header> = Item::new("terra_trusted_header_v1");
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RandomnessStatus {
     pub week: u64, pub cutoff: u64, pub scheduled_at: u64, pub pending: bool,
@@ -118,7 +121,7 @@ fn randomness_status(deps: Deps) -> StdResult<RandomnessStatus> {
     Ok(RandomnessStatus {week,cutoff,scheduled_at,pending})
 }
 fn block_seed(env: &Env, week: u64, anchor: &SudoMsg) -> [u8;32] {
-    let mut bytes=b"HunterPass/block-vdf/v3".to_vec();
+    let mut bytes=b"HunterPass/block-vdf/v4".to_vec();
     for field in [env.block.chain_id.as_bytes(), env.contract.address.as_bytes()] {
         bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
         bytes.extend_from_slice(field);
@@ -133,7 +136,7 @@ fn block_seed(env: &Env, week: u64, anchor: &SudoMsg) -> [u8;32] {
     derive_randomness(&bytes)
 }
 fn check_anchor(env: &Env, cutoff: u64, anchor: &SudoMsg) -> StdResult<()> {
-    let invalid = || StdError::generic_err("Expected the first five finalized blocks at or after Sunday 16:00 UTC.");
+    let invalid = || StdError::generic_err("Expected the first three finalized blocks at or after Sunday 16:00 UTC.");
     if anchor.prior_height == 0 || anchor.prior_time >= cutoff {
         return Err(invalid());
     }
@@ -150,7 +153,7 @@ fn check_anchor(env: &Env, cutoff: u64, anchor: &SudoMsg) -> StdResult<()> {
 }
 #[cfg(test)]
 fn mock_anchor(env: &Env, scheduled_at: u64) -> SudoMsg {
-    let prior_height = env.block.height - 6;
+    let prior_height = env.block.height - 4;
     let cutoff = scheduled_at - MINT_CLOSE_BEFORE_SECS;
     let blocks = std::array::from_fn(|i| AnchorBlock {
         height: prior_height + i as u64 + 1,
@@ -268,6 +271,8 @@ pub struct PassTerms {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct InstantiateMsg {
+    /// Operator-pinned canonical initial checkpoint, immutable after initialization.
+    pub trusted_header: Option<Header>,
     pub protocol_fee_recipient: String,
     pub admin: Option<String>,
     /// Terra validator adresi (terravaloper1...)
@@ -308,6 +313,8 @@ pub enum ExecuteMsg {
     HarvestRewards {},
     ConvertRewards {},
 
+    AdvanceTerraHeader { proof: Box<HeaderProof> },
+    SubmitDrawHeaders { proof: Box<HeaderProof>, predecessors: Box<[Header; 3]> },
     ResolveDraw { output: Binary, proof: Vec<Binary> },
     ProcessPayouts {},
 
@@ -361,6 +368,7 @@ pub enum QueryMsg {
     GetDrawStatus {},
     GetVdfChallenge {},
     GetRandomnessStatus {},
+    GetTrustedTerraHeader {},
 
 }
 
@@ -759,6 +767,12 @@ pub fn instantiate(
         next_draw_at: next_sunday_draw(env.block.time.seconds())?,
     };
 
+    if let Some(header) = msg.trusted_header {
+        terra_headers::check_checkpoint(&env, &header, config.next_draw_at - MINT_CLOSE_BEFORE_SECS)?;
+        TRUSTED_HEADER.save(deps.storage, &header)?;
+    } else if env.block.chain_id == "phoenix-1" {
+        return Err(StdError::generic_err("A trusted Phoenix-1 checkpoint is required."));
+    }
     CONFIG.save(deps.storage, &config)?;
     REWARD_POOL.save(deps.storage, &Uint128::zero())?;
     STORAGE_LAYOUT.save(deps.storage, &LAYOUT_VERSION)?;
@@ -857,6 +871,8 @@ pub fn execute(
         ExecuteMsg::HarvestRewards {} => harvest_rewards(deps, env, info),
         ExecuteMsg::ConvertRewards {} => convert_rewards(deps, env, info),
 
+        ExecuteMsg::AdvanceTerraHeader { proof } => advance_terra_header(deps, env, info, *proof),
+        ExecuteMsg::SubmitDrawHeaders { proof, predecessors } => submit_draw_headers(deps, env, info, *proof, *predecessors),
         ExecuteMsg::ResolveDraw { output, proof } => {
             no_draw_funds(&info)?;
             execute_resolve_number_draw(deps, env, output, proof)
@@ -1421,10 +1437,40 @@ fn execute_claim_redemption(
         .add_attribute("amount_uluna", entry.amount_uluna.to_string()))
 }
 
-/// Development-only planning. A real deployment requires independently
-/// authenticated finalized target data, not just the host block time.
-#[entry_point]
-pub fn sudo(deps: DepsMut, env: Env, anchor: SudoMsg) -> StdResult<Response> {
+fn advance_terra_header(deps: DepsMut, env: Env, info: MessageInfo, proof: HeaderProof) -> StdResult<Response> {
+    let trusted = TRUSTED_HEADER.load(deps.storage)?;
+    let next = &proof.signed_header.header;
+    let cfg = CONFIG.load(deps.storage)?;
+    if !info.funds.is_empty() || terra_headers::seconds(next)? >= cfg.next_draw_at - MINT_CLOSE_BEFORE_SECS {
+        return Err(StdError::generic_err("Checkpoint may not overtake the next draw cutoff."));
+    }
+    terra_headers::verify_update(&env, &trusted, &proof)?;
+    TRUSTED_HEADER.save(deps.storage, next)?;
+    Ok(Response::new().add_attribute("action", "advance_terra_header")
+        .add_attribute("height", next.height.value().to_string()))
+}
+
+fn submit_draw_headers(mut deps: DepsMut, env: Env, info: MessageInfo, proof: HeaderProof, predecessors: [Header; 3]) -> StdResult<Response> {
+    if !info.funds.is_empty() { return Err(StdError::generic_err("Unexpected funds.")); }
+    let status = randomness_status(deps.as_ref())?;
+    if status.pending { return Err(StdError::generic_err("Draw is already anchored.")); }
+    let trusted = TRUSTED_HEADER.load(deps.storage)?;
+    let next = &proof.signed_header.header;
+    let anchor = terra_headers::draw_anchor(&env, status.cutoff, status.scheduled_at, &predecessors, next)?;
+    terra_headers::verify_update(&env, &trusted, &proof)?;
+    let response = start_anchored_draw(deps.branch(), env, anchor)?;
+    TRUSTED_HEADER.save(deps.storage, next)?;
+    Ok(response)
+}
+
+// Only the in-process integration fixtures may bypass signed-header verification.
+// No sudo entry point is present in the compiled contract.
+#[cfg(test)]
+fn sudo(deps: DepsMut, env: Env, anchor: SudoMsg) -> StdResult<Response> {
+    start_anchored_draw(deps, env, anchor)
+}
+
+fn start_anchored_draw(deps: DepsMut, env: Env, anchor: SudoMsg) -> StdResult<Response> {
     ensure_development_chain(&env)?;
     let mut config = CONFIG.load(deps.storage)?;
     let status = randomness_status(deps.as_ref())?;
@@ -1452,7 +1498,7 @@ pub fn sudo(deps: DepsMut, env: Env, anchor: SudoMsg) -> StdResult<Response> {
     CONFIG.save(deps.storage,&config)?;
     DRAW_POT.save(deps.storage,&balance.available_amp_luna)?;
     VDF_CHALLENGE.save(deps.storage,&challenge)?;
-    Ok(Response::new().add_attribute("action","start_draw").add_attribute("week",week.to_string()).add_attribute("first_anchor_height",challenge.anchor.blocks[0].height.to_string()).add_attribute("last_anchor_height",challenge.anchor.blocks[4].height.to_string()).add_attribute("vdf_steps",vdf::STEPS.to_string()))
+    Ok(Response::new().add_attribute("action","start_draw").add_attribute("week",week.to_string()).add_attribute("first_anchor_height",challenge.anchor.blocks[0].height.to_string()).add_attribute("last_anchor_height",challenge.anchor.blocks[2].height.to_string()).add_attribute("vdf_steps",vdf::STEPS.to_string()))
 }
 
 fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw, now:u64) -> StdResult<()> {
@@ -1922,6 +1968,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             to_json_binary(&DrawsResponse { draws })
         }
         QueryMsg::GetVdfChallenge {} => to_json_binary(&VDF_CHALLENGE.may_load(deps.storage)?),
+        QueryMsg::GetTrustedTerraHeader {} => to_json_binary(&TRUSTED_HEADER.may_load(deps.storage)?),
         QueryMsg::GetRandomnessStatus {} => to_json_binary(&randomness_status(deps)?),
 
         QueryMsg::GetDrawStatus {} => {
@@ -2012,6 +2059,7 @@ mod tests {
         let mut deps = mock_dependencies();
         let env = mock_env();
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            trusted_header: None,
             protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: VALIDATOR_1.to_string(), denom: None,
             nft_name: None, nft_symbol: None, base_token_uri: None,
@@ -2049,6 +2097,7 @@ mod tests {
             env.clone(),
             mock_info("admin", &[]),
             InstantiateMsg {
+            trusted_header: None,
             protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
                 admin: None,
                 validator: VALIDATOR_1.to_string(),
@@ -2161,6 +2210,7 @@ mod added_security_tests {
             env,
             mock_info("admin", &[]),
             InstantiateMsg {
+            trusted_header: None,
             protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
                 admin: None,
                 validator: VALIDATOR.to_string(),
@@ -2465,7 +2515,7 @@ mod fixed_sunday_schedule_tests {
     const DRAW: u64 = 1798999200; // 2027-01-03 18:00 UTC
 
     #[test]
-    fn five_block_seed_matches_independent_vector() {
+    fn three_block_seed_matches_independent_vector() {
         let mut env = mock_env();
         env.block.chain_id = "hunter-pass-local".into();
         env.block.height = 12345;
@@ -2474,7 +2524,7 @@ mod fixed_sunday_schedule_tests {
         let anchor = mock_anchor(&env,DRAW);
         check_anchor(&env,DRAW-MINT_CLOSE_BEFORE_SECS,&anchor).unwrap();
         assert_eq!(hex::encode(block_seed(&env,1,&anchor)),
-            "5db44a6740a6605a679c35f7b9c5f44ff66cefa1ce31d917a44aff238f36afe2");
+            "f8da17f8af7125812bbe988877c6422406c046f8143489cf01e8de3b36385421");
     }
 
     #[test]
@@ -2520,6 +2570,7 @@ mod fixed_sunday_schedule_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(DRAW - 7201);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            trusted_header: None,
             protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
@@ -2563,6 +2614,7 @@ mod immutable_number_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1_700_000_000);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            trusted_header: None,
             protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: "validator".to_string(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,
@@ -2674,6 +2726,7 @@ mod immutable_admin_tests {
         let mut env = mock_env();
         env.block.time = Timestamp::from_seconds(1798999200 - 7201);
         instantiate(deps.as_mut(), env.clone(), mock_info("admin", &[]), InstantiateMsg {
+            trusted_header: None,
             protocol_fee_recipient: "terra1crqergz7hcqmtf7fltz07q73th9skzmdq3rs9y".into(),
             admin: None, validator: "validator".into(), denom: None, nft_name: None,
             nft_symbol: None, base_token_uri: None, entry_deposit_uluna: None,

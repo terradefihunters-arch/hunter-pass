@@ -3,7 +3,7 @@ const {createHash}=require("node:crypto");
 const {prove}=require("./vdf-worker.js");
 (async()=>{
  const seed=Buffer.from("f400aab1f4bdc1e7c741204d5d4b786b23038c770da160b38cd8ccdb2a733d1e","hex").toString("base64");
- const fixture={week:1,seed,steps:65536,anchor:{blocks:Array.from({length:5},(_,i)=>({hash:Buffer.alloc(32,77+i).toString('base64')}))}};
+ const fixture={week:1,seed,steps:65536,anchor:{blocks:Array.from({length:3},(_,i)=>({hash:Buffer.alloc(32,77+i).toString('base64')}))}};
  await assert.rejects(prove(fixture));
  const p=await prove(fixture,()=>{},true);
  assert.equal(p.proof.length,16);

@@ -101,6 +101,7 @@ fn run_flow(apr:u64,wallet:&str) {
     assert_eq!(token.as_str(),ERIS_MAINNET_TOKEN);
     assert_eq!(hub.as_str(),ERIS_MAINNET_HUB);
     let p=app.instantiate_contract(principal_id,admin.clone(),&InstantiateMsg {
+        trusted_header: None,
         protocol_fee_recipient:wallet.into(),
         admin:None,validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
@@ -116,7 +117,7 @@ fn run_flow(apr:u64,wallet:&str) {
     let (output,proof)=vdf::prove(&seed);
     let draw_digest=vdf::verify(&seed,&output,&proof).unwrap();
     let numbers=sample_six(draw_digest).unwrap();
-    println!("EXAMPLE first_height={} last_height={} seed={} steps={} output_digest={} numbers={:?}",anchor.blocks[0].height,anchor.blocks[4].height,hex::encode(seed),vdf::STEPS,hex::encode(derive_randomness(output.as_slice())),numbers);
+    println!("EXAMPLE first_height={} last_height={} seed={} steps={} output_digest={} numbers={:?}",anchor.blocks[0].height,anchor.blocks[2].height,hex::encode(seed),vdf::STEPS,hex::encode(derive_randomness(output.as_slice())),numbers);
     let other=if numbers==[1,2,3,4,5,6]{[1,2,3,4,5,7]}else{[1,2,3,4,5,6]};
     for (owner,nums) in [(&alice,numbers),(&bob,numbers),(&alice,numbers),(&bob,other)] {
         app.execute_contract(owner.clone(),p.clone(),&ExecuteMsg::MintPass{numbers:nums},&coins(DEFAULT_ENTRY_DEPOSIT_ULUNA,"uluna")).unwrap();
@@ -278,6 +279,7 @@ fn validator_only_manager_moves_bonded_pool_without_touching_exits_or_wallets() 
     app.update_block(|b|{b.chain_id="hunter-pass-local".into();b.time=Timestamp::from_seconds(start);});
     let code=app.store_code(Box::new(ContractWrapper::new(fixture_execute,instantiate,query).with_reply(reply).with_migrate(migrate)));
     let p=app.instantiate_contract(code,admin.clone(),&InstantiateMsg {
+        trusted_header: None,
         protocol_fee_recipient:FEE.into(),
         admin:Some(admin.to_string()),validator:"validator".into(),denom:None,nft_name:None,nft_symbol:None,
         base_token_uri:None,entry_deposit_uluna:None,exit_return_uluna:None,extra_stake_secs:None,unbonding_secs:None,
