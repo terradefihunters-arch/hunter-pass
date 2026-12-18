@@ -85,21 +85,26 @@ fn ensure_entries_open(now: u64, _next_draw_at: u64, _pending: bool) -> StdResul
     }
     Ok(())
 }
-// Chain-only callback. The host MUST authenticate both adjacent headers from
-// consensus history. Never expose this input as a wallet or manager message.
+// The consensus host must authenticate the predecessor and all five headers.
+// This is never a wallet- or manager-supplied input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AnchorBlock {
+    pub height: u64,
+    pub time: u64,
+    pub hash: Binary,
+}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SudoMsg {
     pub scheduled_at: u64,
     pub prior_height: u64,
     pub prior_time: u64,
-    pub next_time: u64,
-    pub prior_hash: Binary,
+    pub blocks: [AnchorBlock; 5],
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct VdfChallenge {
     pub week: u64, pub seed: Binary, pub steps: u64, pub anchor: SudoMsg,
 }
-const VDF_CHALLENGE: Item<VdfChallenge> = Item::new("block_vdf_challenge_v2");
+const VDF_CHALLENGE: Item<VdfChallenge> = Item::new("block_vdf_challenge_v3");
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RandomnessStatus {
     pub week: u64, pub cutoff: u64, pub scheduled_at: u64, pub pending: bool,
@@ -113,7 +118,7 @@ fn randomness_status(deps: Deps) -> StdResult<RandomnessStatus> {
     Ok(RandomnessStatus {week,cutoff,scheduled_at,pending})
 }
 fn block_seed(env: &Env, week: u64, anchor: &SudoMsg) -> [u8;32] {
-    let mut bytes=b"HunterPass/block-vdf/v2".to_vec();
+    let mut bytes=b"HunterPass/block-vdf/v3".to_vec();
     for field in [env.block.chain_id.as_bytes(), env.contract.address.as_bytes()] {
         bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
         bytes.extend_from_slice(field);
@@ -121,13 +126,38 @@ fn block_seed(env: &Env, week: u64, anchor: &SudoMsg) -> [u8;32] {
     for value in [week,anchor.scheduled_at,anchor.prior_height] {
         bytes.extend_from_slice(&value.to_be_bytes());
     }
-    bytes.extend_from_slice(anchor.prior_hash.as_slice());
+    for block in &anchor.blocks {
+        bytes.extend_from_slice(&block.height.to_be_bytes());
+        bytes.extend_from_slice(block.hash.as_slice());
+    }
     derive_randomness(&bytes)
 }
+fn check_anchor(env: &Env, cutoff: u64, anchor: &SudoMsg) -> StdResult<()> {
+    let invalid = || StdError::generic_err("Expected the first five finalized blocks at or after Sunday 16:00 UTC.");
+    if anchor.prior_height == 0 || anchor.prior_time >= cutoff {
+        return Err(invalid());
+    }
+    let (mut height, mut time) = (anchor.prior_height, anchor.prior_time);
+    for block in &anchor.blocks {
+        if height.checked_add(1) != Some(block.height) || block.height >= env.block.height ||
+            block.time < cutoff || block.time < time || block.time > env.block.time.seconds() ||
+            block.hash.len() != 32 || block.hash.as_slice().iter().all(|b| *b == 0) {
+            return Err(invalid());
+        }
+        (height, time) = (block.height, block.time);
+    }
+    Ok(())
+}
 #[cfg(test)]
-fn mock_anchor(env:&Env, scheduled_at:u64)->SudoMsg {
-    SudoMsg{scheduled_at,prior_height:env.block.height-1,prior_time:scheduled_at-1,
-        next_time:scheduled_at,prior_hash:Binary::from(vec![77;32])}
+fn mock_anchor(env: &Env, scheduled_at: u64) -> SudoMsg {
+    let prior_height = env.block.height - 6;
+    let cutoff = scheduled_at - MINT_CLOSE_BEFORE_SECS;
+    let blocks = std::array::from_fn(|i| AnchorBlock {
+        height: prior_height + i as u64 + 1,
+        time: cutoff + i as u64,
+        hash: Binary::from(vec![77 + i as u8; 32]),
+    });
+    SudoMsg { scheduled_at, prior_height, prior_time: cutoff - 1, blocks }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1408,13 +1438,10 @@ pub fn sudo(deps: DepsMut, env: Env, anchor: SudoMsg) -> StdResult<Response> {
     let mut config = CONFIG.load(deps.storage)?;
     let status = randomness_status(deps.as_ref())?;
     let scheduled=status.scheduled_at;
-    if status.pending || !is_scheduled_draw(scheduled) || anchor.scheduled_at != scheduled ||
-        anchor.prior_time >= scheduled || anchor.next_time < scheduled ||
-        anchor.next_time > env.block.time.seconds() || anchor.prior_height == 0 ||
-        anchor.prior_height >= env.block.height || anchor.prior_hash.len()!=32 ||
-        anchor.prior_hash.as_slice().iter().all(|b| *b==0) {
-        return Err(StdError::generic_err("Expected the canonical block immediately before this Sunday 18:00 UTC."));
+    if status.pending || !is_scheduled_draw(scheduled) || anchor.scheduled_at != scheduled {
+        return Err(StdError::generic_err("No matching unanchored draw."));
     }
+    check_anchor(&env, status.cutoff, &anchor)?;
     let week = status.week;
 
     let snapshot=freeze_if_due(deps.storage,&config,env.block.time.seconds())?.ok_or_else(||StdError::generic_err("Missing cutoff snapshot"))?;
@@ -1434,7 +1461,7 @@ pub fn sudo(deps: DepsMut, env: Env, anchor: SudoMsg) -> StdResult<Response> {
     CONFIG.save(deps.storage,&config)?;
     DRAW_POT.save(deps.storage,&balance.available_amp_luna)?;
     VDF_CHALLENGE.save(deps.storage,&challenge)?;
-    Ok(Response::new().add_attribute("action","start_draw").add_attribute("week",week.to_string()).add_attribute("anchor_height",challenge.anchor.prior_height.to_string()).add_attribute("block_hash",hex::encode(challenge.anchor.prior_hash.as_slice())).add_attribute("vdf_steps",vdf::STEPS.to_string()))
+    Ok(Response::new().add_attribute("action","start_draw").add_attribute("week",week.to_string()).add_attribute("first_anchor_height",challenge.anchor.blocks[0].height.to_string()).add_attribute("last_anchor_height",challenge.anchor.blocks[4].height.to_string()).add_attribute("vdf_steps",vdf::STEPS.to_string()))
 }
 
 fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw, now:u64) -> StdResult<()> {
@@ -1461,6 +1488,9 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, outpu
         return Err(StdError::generic_err("Draw already verified."));
     }
     let challenge = VDF_CHALLENGE.load(deps.storage)?;
+    if env.block.time.seconds() < challenge.anchor.scheduled_at {
+        return Err(StdError::generic_err("Proof submission opens at Sunday 18:00 UTC."));
+    }
     if challenge.week != pending.week || challenge.steps != vdf::STEPS || challenge.seed.as_slice() != block_seed(&env,pending.week,&challenge.anchor).as_slice() {
         return Err(StdError::generic_err("Invalid VDF challenge."));
     }
@@ -2462,6 +2492,19 @@ mod fixed_sunday_schedule_tests {
     use cosmwasm_std::{coins, Timestamp};
 
     const DRAW: u64 = 1798999200; // 2027-01-03 18:00 UTC
+
+    #[test]
+    fn five_block_seed_matches_independent_vector() {
+        let mut env = mock_env();
+        env.block.chain_id = "hunter-pass-local".into();
+        env.block.height = 12345;
+        env.block.time = Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS+5);
+        env.contract.address = cosmwasm_std::Addr::unchecked("contract-fixture");
+        let anchor = mock_anchor(&env,DRAW);
+        check_anchor(&env,DRAW-MINT_CLOSE_BEFORE_SECS,&anchor).unwrap();
+        assert_eq!(hex::encode(block_seed(&env,1,&anchor)),
+            "5db44a6740a6605a679c35f7b9c5f44ff66cefa1ce31d917a44aff238f36afe2");
+    }
 
     #[test]
     fn utc_schedule_is_constant_across_seasons() {

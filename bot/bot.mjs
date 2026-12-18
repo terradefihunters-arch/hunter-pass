@@ -44,7 +44,7 @@ async function send(msg,week){
  await verify();const d=await read();
  assert(uint(d.state.week)===week,"Week changed");
  if(keys[0]==="convert_rewards")assert(!d.state.pending&&d.now<uint(d.state.cutoff),"Conversion cutoff passed");
- if(keys[0]==="resolve_draw")assert(d.challenge&&!d.payout&&uint(d.challenge.week)===week,"No matching challenge");
+ if(keys[0]==="resolve_draw")assert(d.challenge&&!d.payout&&uint(d.challenge.week)===week&&d.now>=uint(d.state.scheduled_at),"No matching challenge open for settlement");
  if(keys[0]==="process_payouts")assert(d.payout&&uint(d.payout.week)===week,"No matching payout");
  const encoded={typeUrl:"/cosmwasm.wasm.v1.MsgExecuteContract",value:{sender:account.address,contract:CONTRACT_ADDRESS,msg:Buffer.from(JSON.stringify(msg)),funds:[]}};
  const estimated=await client.simulate(account.address,[encoded],"");

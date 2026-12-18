@@ -80,7 +80,7 @@ jobs:
           x = pow(int.from_bytes(seed, 'big'), 2, N)
           y = square(x, T)
           expected = [base64.b64encode(v.to_bytes(256,'big')).decode() for v in [y,*prove(x,y,T)]]
-          browser = json.loads(subprocess.check_output(['node','-e', 'globalThis.crypto=require("node:crypto").webcrypto; require("./vdf-worker.js").prove(JSON.parse(process.argv[1]),()=>{},true).then(v=>console.log(JSON.stringify(v))).catch(e=>{console.error(e);process.exit(1)})',json.dumps({'seed':base64.b64encode(seed).decode(),'week':1,'steps':T,'anchor':{'prior_hash':base64.b64encode(bytes([77])*32).decode()}})]))
+          browser = json.loads(subprocess.check_output(['node','-e', 'globalThis.crypto=require("node:crypto").webcrypto; require("./vdf-worker.js").prove(JSON.parse(process.argv[1]),()=>{},true).then(v=>console.log(JSON.stringify(v))).catch(e=>{console.error(e);process.exit(1)})',json.dumps({'seed':base64.b64encode(seed).decode(),'week':1,'steps':T,'anchor':{'blocks':[{'hash':base64.b64encode(bytes([77+i])*32).decode()} for i in range(5)]}})]))
           assert [browser['output'],*browser['proof']] == expected, 'Browser prover differs from Python'
           print('Native and browser short proof vectors and negative tests passed; full long proof is not run in CI.')
           PY

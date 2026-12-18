@@ -7,7 +7,7 @@ on:
       - 'manual/hunter_vdf.c'
       - '.github/workflows/hunter-pass-keeper.yml'
   schedule:
-    - cron: '17 16 * * 0'
+    - cron: '1 18 * * 0'
     - cron: '17 5 * * *'
   workflow_dispatch:
     inputs:
@@ -52,7 +52,7 @@ jobs:
           if-no-files-found: error
   keeper:
     needs: check
-    if: ${{ github.ref == 'refs/heads/main' && vars.HUNTER_PASS_LIVE == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'prepare')) }}
+    if: ${{ github.ref == 'refs/heads/main' && vars.HUNTER_PASS_FIVE_BLOCK_LIVE == 'true' && vars.HUNTER_PASS_LIVE == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'prepare')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     environment: hunter-pass-production

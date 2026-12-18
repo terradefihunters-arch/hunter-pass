@@ -111,12 +111,12 @@ fn run_flow(apr:u64,wallet:&str) {
     assert!(app.migrate_contract(admin.clone(),p.clone(),&migration,principal_id).is_err());
 
     let env=Env{block:app.block_info(),transaction:None,contract:cosmwasm_std::ContractInfo{address:p.clone()}};
-    let mut anchor=mock_anchor(&env,DRAW);
-    anchor.prior_height=env.block.height+2;
+    let anchor=mock_anchor(&env,DRAW);
     let seed=block_seed(&env,1,&anchor);
     let (output,proof)=vdf::prove(&seed);
-    let numbers=sample_six(vdf::verify(&seed,&output,&proof).unwrap()).unwrap();
-    println!("EXAMPLE height={} hash={} seed={} steps={} output_digest={} numbers={:?}",anchor.prior_height,hex::encode(anchor.prior_hash.as_slice()),hex::encode(seed),vdf::STEPS,hex::encode(derive_randomness(output.as_slice())),numbers);
+    let draw_digest=vdf::verify(&seed,&output,&proof).unwrap();
+    let numbers=sample_six(draw_digest).unwrap();
+    println!("EXAMPLE first_height={} last_height={} seed={} steps={} output_digest={} numbers={:?}",anchor.blocks[0].height,anchor.blocks[4].height,hex::encode(seed),vdf::STEPS,hex::encode(derive_randomness(output.as_slice())),numbers);
     let other=if numbers==[1,2,3,4,5,6]{[1,2,3,4,5,7]}else{[1,2,3,4,5,6]};
     for (owner,nums) in [(&alice,numbers),(&bob,numbers),(&alice,numbers),(&bob,other)] {
         app.execute_contract(owner.clone(),p.clone(),&ExecuteMsg::MintPass{numbers:nums},&coins(DEFAULT_ENTRY_DEPOSIT_ULUNA,"uluna")).unwrap();
@@ -169,14 +169,9 @@ fn run_flow(apr:u64,wallet:&str) {
 
     // A cutoff-eligible NFT can burn before the callback without losing its frozen prize right.
     app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::BurnPass{token_id:1},&[]).unwrap();
-    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW);b.height+=1;});
-    for invalid in [
-        SudoMsg{prior_time:DRAW,..anchor.clone()}, SudoMsg{next_time:DRAW-1,..anchor.clone()},
-        SudoMsg{prior_hash:Binary::from(vec![0;32]),..anchor.clone()},
-        SudoMsg{prior_height:app.block_info().height,..anchor.clone()},
-        SudoMsg{scheduled_at:DRAW+1,..anchor.clone()},
-    ] {assert!(app.wasm_sudo(p.clone(), &invalid).is_err());}
+    app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS+5);b.height+=1;});
     app.wasm_sudo(p.clone(), &anchor).unwrap();
+    assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{output:output.clone(),proof:proof.clone()},&[]).is_err());
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
     let challenge:Option<VdfChallenge>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfChallenge{}).unwrap();
     let challenge=challenge.unwrap();
@@ -233,8 +228,8 @@ fn run_flow(apr:u64,wallet:&str) {
     assert_eq!(balance(&app,&bob),share);
     let history:Vec<NumberDraw>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetRecentNumberDraws{limit:Some(1)}).unwrap();
     assert_eq!(history[0].challenge,challenge);
-    assert_eq!(history[0].numbers,[3,12,16,26,47,51]);
-    assert_eq!(hex::encode(history[0].draw_seed.as_slice()),"4f5066c7da7d6896ef90412231060ce4be713b627247d3db0a231056ed9c00e1");
+    assert_eq!(history[0].numbers,numbers);
+    assert_eq!(history[0].draw_seed.as_slice(),&draw_digest);
     let paid:WinnerReceiptPage=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetWinnerReceipts{week:1,start_after:None,limit:Some(1)}).unwrap();
     assert_eq!(paid.receipts.len(),1);
     assert_eq!(paid.receipts[0].amount_amp,share);

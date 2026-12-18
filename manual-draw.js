@@ -31,7 +31,7 @@ function mount(){
     if(!e)return;
     if(live){const t=live.now,s=live.state;
       $("manual-draw").disabled=!live.payout&&!live.challenge;
-      $("proof-submit").disabled=!live.challenge||!!live.payout;
+      $("proof-submit").disabled=!live.challenge||!!live.payout||t<Number(s.scheduled_at);
     }
   }
   async function query(client){const q=msg=>client.queryContractSmart(cfg.principal,msg);
@@ -42,7 +42,7 @@ function mount(){
   }
   function render(d){live=d;const s=d.state;
     $("entropy-phase").textContent="Week "+s.week+" · "+(s.pending?"Proof or payout pending":"Waiting for chain anchor");
-    $("entropy-counts").textContent=d.challenge?"Block "+d.challenge.anchor.prior_height:"Six distinct numbers";
+    $("entropy-counts").textContent=d.challenge?"Blocks "+d.challenge.anchor.blocks[0].height+"–"+d.challenge.anchor.blocks[4].height:"Six distinct numbers";
     $("draw-bounty").textContent=root.HunterChain.units(d.bounty)+" LUNA available";
     $("entropy-deadline").textContent="Scheduled for "+new Date(Number(s.scheduled_at)*1000).toISOString();
     $("vdf-challenge").value=d.challenge?JSON.stringify(d.challenge,null,2):"";
@@ -98,6 +98,7 @@ function mount(){
           if(String(d.state.week)!==week){status("Already completed by another participant.");return}
           if(!d.payout){
             assert(d.challenge&&d.challenge.seed===p.seed&&String(d.challenge.week)===week,"Challenge changed");
+            if(d.now<Number(d.state.scheduled_at)){status("Proof ready. Submit it at or after 18:00 UTC.");return}
             await send({resolve_draw:{output:p.output,proof:p.proof}});
             d=await query(client);render(d);
           }
@@ -110,6 +111,7 @@ function mount(){
         $("chain-refresh").click();return;
       }else if(action==="proof"){
         assert(d.challenge&&!d.payout,"No pending VDF proof");
+        assert(d.now>=Number(s.scheduled_at),"Proof submission opens at 18:00 UTC.");
         const p=JSON.parse($("vdf-proof").value);
         assert(p.seed===d.challenge.seed&&String(p.week)===String(d.challenge.week)&&String(p.steps)===String(d.challenge.steps),"Proof is for another challenge");
         assert(typeof p.output==="string"&&bytes(p.output).length===256&&Array.isArray(p.proof)&&p.proof.length===Math.log2(Number(d.challenge.steps))&&p.proof.every(x=>typeof x==="string"&&bytes(x).length===256),"Invalid VDF proof format");
