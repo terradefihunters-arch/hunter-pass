@@ -67,7 +67,7 @@ fn full_transaction_flow_with_atomic_rollback_and_real_cw20_transfers() {
 }
 #[test]
 fn surplus_fees_reach_selected_wallet() {
-    // Artificially high mock yield exercises the positive fee after filling the bounty.
+    // Artificially high mock yield also exercises the configured fee recipient.
     use bech32::ToBase32;
     let second=bech32::encode("terra",vec![7u8;20].to_base32(),bech32::Variant::Bech32).unwrap();
     run_flow(10000,&second);
@@ -147,12 +147,9 @@ fn run_flow(apr:u64,wallet:&str) {
     assert_eq!(vault_data(&app).available_amp_luna,Uint128::new(100_000_001));
     app.execute_contract(admin.clone(),hub,&HubMsg::SetFailure{enabled:false},&[]).unwrap();
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ConvertRewards{},&[]).unwrap();
-    let retained=Uint128::new(earned.u128()/10).min(Uint128::new(DRAW_BOUNTY_ULUNA));
-    let spent=earned-retained;
-    let gross=spent.multiply_ratio(4u128,5u128);
-    let fee=gross.multiply_ratio(Uint128::new(earned.u128()/10)-retained,spent);
-    let bounty=|app:&cw_multi_test::App| -> Uint128 {app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetDrawBounty{}).unwrap()};
-    assert_eq!(bounty(&app),retained);
+    let gross=earned.multiply_ratio(4u128,5u128);
+    let fee=gross.multiply_ratio(1u128,10u128);
+    assert!(!fee.is_zero());
     let pot=Uint128::new(100_000_001)+gross-fee;
     assert_eq!(reward(&app),Uint128::zero());
     assert_eq!(vault_data(&app).available_amp_luna,pot);
@@ -163,7 +160,7 @@ fn run_flow(apr:u64,wallet:&str) {
         assert!(!fee.is_zero());
         assert_eq!(balance(&app,&Addr::unchecked(FEE)),Uint128::zero());
     }
-    println!("STRESS apr={} earned={} bounty={} fee_amp={} pot_amp={}",apr,earned,retained,fee,pot);
+    println!("STRESS apr={} earned={} fee_amp={} pot_amp={}",apr,earned,fee,pot);
     app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW-MINT_CLOSE_BEFORE_SECS);b.height+=1;});
     assert!(app.wasm_sudo(p.clone(), &anchor).is_err());
 
@@ -184,7 +181,6 @@ fn run_flow(apr:u64,wallet:&str) {
     assert!(app.wasm_sudo(p.clone(), &anchor).is_err());
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ResolveDraw{output:Binary::from(vec![0u8;256]),proof:proof.clone()},&[]).is_err());
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
-    assert_eq!(bounty(&app),retained);
     // Real staking-module unbond and claim succeed before any VDF proof.
     app.update_block(|b|{b.time=Timestamp::from_seconds(DRAW+5*DAY_SECS+21);b.height+=1;});
     app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::ProcessDueUnstakes{limit:None},&[]).unwrap();
@@ -209,14 +205,12 @@ fn run_flow(apr:u64,wallet:&str) {
     assert!(app.execute_contract(alice.clone(),p.clone(),&ExecuteMsg::ClaimRedemption{token_id:1},&[]).is_err());
     assert_eq!(balance(&app,&p),pot);
     assert_eq!(vault_data(&app).reserved_amp_luna,pot);
-    assert_eq!(bounty(&app),retained);
     let still_pending:Option<VdfChallenge>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetVdfChallenge{}).unwrap();
     assert_eq!(still_pending.unwrap().seed.as_slice(),&seed);
     let keeper_before=app.wrap().query_balance(keeper.clone(),"uluna").unwrap().amount;
     let resolve=ExecuteMsg::ResolveDraw{output,proof};
     app.execute_contract(keeper.clone(),p.clone(),&resolve,&[]).unwrap();
-    assert_eq!(app.wrap().query_balance(keeper.clone(),"uluna").unwrap().amount,keeper_before+retained);
-    assert_eq!(bounty(&app),Uint128::zero());
+    assert_eq!(app.wrap().query_balance(keeper.clone(),"uluna").unwrap().amount,keeper_before);
     assert!(app.execute_contract(keeper.clone(),p.clone(),&resolve,&[]).is_err());
     assert!(app.execute_contract(keeper.clone(),p.clone(),&ExecuteMsg::SyncDonations{},&[]).is_err());
     let native_before_payout=app.wrap().query_balance(p.clone(),"uluna").unwrap().amount;
@@ -229,6 +223,7 @@ fn run_flow(apr:u64,wallet:&str) {
     let history:Vec<NumberDraw>=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetRecentNumberDraws{limit:Some(1)}).unwrap();
     assert_eq!(history[0].challenge,challenge);
     assert_eq!(history[0].numbers,numbers);
+    assert_eq!(history[0].winner_count,2,"The third matching NFT was minted after the cutoff.");
     assert_eq!(history[0].draw_seed.as_slice(),&draw_digest);
     let paid:WinnerReceiptPage=app.wrap().query_wasm_smart(p.clone(),&QueryMsg::GetWinnerReceipts{week:1,start_after:None,limit:Some(1)}).unwrap();
     assert_eq!(paid.receipts.len(),1);

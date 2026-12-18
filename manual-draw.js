@@ -35,15 +35,14 @@ function mount(){
     }
   }
   async function query(client){const q=msg=>client.queryContractSmart(cfg.principal,msg);
-    const [state,challenge,payout,block,bounty]=await Promise.all([q({get_randomness_status:{}}),q({get_vdf_challenge:{}}),q({get_payout_status:{}}),client.getBlock(),q({get_draw_bounty:{}})]);
+    const [state,challenge,payout,block]=await Promise.all([q({get_randomness_status:{}}),q({get_vdf_challenge:{}}),q({get_payout_status:{}}),client.getBlock()]);
     const now=Date.parse(block.header.time)/1000;assert(Number.isFinite(now),"Invalid chain time");
     assert(Number(state.scheduled_at)-Number(state.cutoff)===7200,"Invalid schedule");
-    return {state,challenge,payout,now,bounty};
+    return {state,challenge,payout,now};
   }
   function render(d){live=d;const s=d.state;
     $("entropy-phase").textContent="Week "+s.week+" · "+(s.pending?"Proof or payout pending":"Waiting for chain anchor");
     $("entropy-counts").textContent=d.challenge?"Blocks "+d.challenge.anchor.blocks[0].height+"–"+d.challenge.anchor.blocks[4].height:"Six distinct numbers";
-    $("draw-bounty").textContent=root.HunterChain.units(d.bounty)+" LUNA available";
     $("entropy-deadline").textContent="Scheduled for "+new Date(Number(s.scheduled_at)*1000).toISOString();
     $("vdf-challenge").value=d.challenge?JSON.stringify(d.challenge,null,2):"";
     update();

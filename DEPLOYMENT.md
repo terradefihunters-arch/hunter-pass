@@ -15,11 +15,11 @@ This branch requires a fresh instantiation. Do not migrate a live contract. Phoe
 
 Set the required protocol_fee_recipient field in the instantiate JSON to your own public 20-byte Terra account address. There is no fallback. Verify wallet control separately. A correct checksum does not prove ownership. No manager method can change the recipient. Before a reviewed release, pin the exact same address in chain-read.js as DEPLOYMENT.feeRecipient. Keep validator and admin configuration separate.
 
-Only converted staking rewards fund the 10% fee. The fee first replenishes the native proof bounty up to 10 LUNA. The wallet receives the remainder in ampLUNA, which can be zero. Direct LUNA stake donations remain permanent principal.
+After converting verified staking rewards, 10% of the resulting ampLUNA (rounded down to whole micro-units) goes to the protocol wallet and the remainder to the jackpot. No proof submission reward or native reserve is retained. The submitter pays normal network gas. Direct LUNA stake donations remain permanent principal.
 
 ## Reserve checks
 
-The contract has one account. Native matured principal, verified native rewards and bounty are separately accounted. Claims require liquid coverage of all three. Conversion checks coverage and reconciles balance changes. Jackpot payments use accounted CW20 ampLUNA. A shortfall can block claims. Validator slashing or larger queues can delay or prevent withdrawals. Burns retain 10 LUNA and queue a nominal 90 LUNA. Wait at least four days for a batch, then 21 days from actual undelegation. At most 50 requests per batch and at least three days between batches. Processing needs transactions.
+The contract has one account. Native matured principal and verified native rewards are separately accounted. Claims require liquid coverage of both. Conversion checks coverage and reconciles balance changes. Jackpot payments use accounted CW20 ampLUNA. A shortfall can block claims. Validator slashing or larger queues can delay or prevent withdrawals. Burns retain 10 LUNA and queue a nominal 90 LUNA. Wait at least four days for a batch, then 21 days from actual undelegation. At most 50 requests per batch and at least three days between batches. Processing needs transactions.
 
 ## Reproduce the checks
 

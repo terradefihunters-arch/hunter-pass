@@ -346,7 +346,6 @@ pub enum QueryMsg {
     GetConfig {},
     JackpotBalance {},
     GetRewardReserve {},
-    GetDrawBounty {},
     GetPassMetadata { token_id: u64 },
     GetCombinationCount { numbers: [u8; 6] },
     GetNftCounts {},
@@ -552,13 +551,9 @@ pub const PENDING_DRAW: Item<PendingDraw> = Item::new("pending_draw");
 pub const PASS_TERMS: Map<u64, PassTerms> = Map::new("pass_terms");
 /// This ledger contains ONLY verified staking-reward withdrawals, never principal or donations.
 pub const REWARD_POOL: Item<Uint128> = Item::new("reward_pool_v2");
-const DRAW_BOUNTY_RESERVE: Item<Uint128> = Item::new("draw_bounty_reserve_v1");
-const DRAW_BOUNTY_ULUNA: u128 = 10_000_000;
-fn bounty_reserve(storage: &dyn cosmwasm_std::Storage) -> StdResult<Uint128> { Ok(DRAW_BOUNTY_RESERVE.may_load(storage)?.unwrap_or_default()) }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct ErisConversion {
     reward_uluna: Uint128,
-    retained_uluna: Uint128,
     native_before: Uint128,
     token_before: Uint128,
     fee_before: Uint128,
@@ -864,7 +859,7 @@ pub fn execute(
 
         ExecuteMsg::ResolveDraw { output, proof } => {
             no_draw_funds(&info)?;
-            execute_resolve_number_draw(deps, env, info, output, proof)
+            execute_resolve_number_draw(deps, env, output, proof)
         },
         ExecuteMsg::ProcessPayouts {} => {
             no_draw_funds(&info)?;
@@ -906,16 +901,12 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
     check_eris_pair(deps.as_ref())?;
     let native_before = deps.querier.query_balance(&env.contract.address, "uluna")?.amount;
     let matured = settle_matured_batches(deps.storage, env.block.time.seconds())?;
-    let reserve=bounty_reserve(deps.storage)?;
-    let required = matured.checked_add(reward)?.checked_add(reserve)?;
+    let required = matured.checked_add(reward)?;
     if native_before < required {
         return Err(StdError::generic_err("Insufficient liquid reserve; conversion blocked."));
     }
-    // Retain only a portion of the existing 10% protocol fee, never principal or jackpot.
-    let retained = Uint128::new(reward.u128()/10).min(Uint128::new(DRAW_BOUNTY_ULUNA).checked_sub(reserve)?);
-    let spend=reward.checked_sub(retained)?;
     let context = ErisConversion {
-        reward_uluna: reward, retained_uluna: retained, native_before,
+        reward_uluna: reward, native_before,
         token_before: amp_balance(deps.as_ref(), &env.contract.address)?,
         fee_before: amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(CONFIG.load(deps.storage)?.protocol_fee_recipient))?,
         minted: None,
@@ -926,7 +917,7 @@ fn convert_rewards(deps: DepsMut, env: Env, info: MessageInfo) -> StdResult<Resp
         .add_submessage(SubMsg::reply_on_success(WasmMsg::Execute {
             contract_addr: ERIS_MAINNET_HUB.into(),
             msg: to_json_binary(&ErisExecute::Bond { receiver: Some(env.contract.address.to_string()) })?,
-            funds: vec![Coin { denom: "uluna".into(), amount: spend }],
+            funds: vec![Coin { denom: "uluna".into(), amount: reward }],
         }, REPLY_ERIS_BOND_ID)))
 }
 
@@ -1395,7 +1386,7 @@ fn execute_claim_redemption(
     }
     // A shortfall cannot be resolved by the first claimant consuming the
     // remaining principal of other matured exits. Fail closed for all.
-    let required = reward_reserved.checked_add(bounty_reserve(deps.storage)?)?.checked_add(matured)
+    let required = reward_reserved.checked_add(matured)
         .map_err(|_| StdError::generic_err("Liquid reserve overflow."))?;
     if liquid_balance < required {
         return Err(StdError::generic_err(
@@ -1481,7 +1472,7 @@ fn finish_number_draw(storage: &mut dyn cosmwasm_std::Storage, draw: &NumberDraw
     Ok(())
 }
 
-fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, output: Binary, proof: Vec<Binary>) -> StdResult<Response> {
+fn execute_resolve_number_draw(deps: DepsMut, env: Env, output: Binary, proof: Vec<Binary>) -> StdResult<Response> {
     ensure_development_chain(&env)?;
     let pending = PENDING_DRAW.load(deps.storage)?;
     if PAYOUT.may_load(deps.storage)?.is_some() {
@@ -1510,7 +1501,7 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, outpu
         week: pending.week, target_round: pending.target_round, numbers, pot_amp: pot,
         winner_count, share_amp: share, processed: 0, paid_amp: Uint128::zero(), last_token_id: None,
     };
-    let mut response = Response::new()
+    let response = Response::new()
         .add_attribute("action", "verify_number_draw")
         .add_attribute("week", draw.week.to_string())
         .add_attribute("numbers", numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
@@ -1520,19 +1511,6 @@ fn execute_resolve_number_draw(deps: DepsMut, env: Env, info: MessageInfo, outpu
         draw.processed = winner_count;
         finish_number_draw(deps.storage, &draw,env.block.time.seconds())?;
     } else { PAYOUT.save(deps.storage, &draw)?; }
-    // Pay the first accepted proof submitter once. Invalid proofs, empty draws,
-    // and subsequent payout batches cannot access this independently funded reserve.
-    let available=bounty_reserve(deps.storage)?;
-    let amount=available.min(Uint128::new(DRAW_BOUNTY_ULUNA));
-    if !amount.is_zero() {
-        let matured=settle_matured_batches(deps.storage,env.block.time.seconds())?;
-        let rewards=REWARD_POOL.may_load(deps.storage)?.unwrap_or_default();
-        let liquid=deps.querier.query_balance(&env.contract.address,"uluna")?.amount;
-        if liquid >= matured.checked_add(rewards)?.checked_add(available)? {
-            DRAW_BOUNTY_RESERVE.save(deps.storage,&available.checked_sub(amount)?)?;
-            response=response.add_message(BankMsg::Send{to_address:info.sender.to_string(),amount:vec![Coin{denom:"uluna".into(),amount}]}).add_attribute("draw_bounty_uluna",amount.to_string());
-        }
-    }
     Ok(response)
 }
 
@@ -1638,31 +1616,26 @@ fn split_jackpot(pot: Uint128, winners: u64) -> StdResult<(Uint128, Uint128)> {
     let paid = share.checked_mul(n).map_err(|_| StdError::generic_err("Prize overflow."))?;
     Ok((share, pot.checked_sub(paid).map_err(|_| StdError::generic_err("Prize underflow."))?))
 }
-// The remaining fee fraction is proportional to the native amount converted.
-fn conversion_fee(ctx: &ErisConversion, minted: Uint128) -> StdResult<Uint128> {
-    let native_fee=Uint128::new(ctx.reward_uluna.u128()/10).checked_sub(ctx.retained_uluna)?;
-    let spent=ctx.reward_uluna.checked_sub(ctx.retained_uluna)?;
-    Ok(minted.multiply_ratio(native_fee,spent))
+// Only newly minted ampLUNA from verified staking rewards is fee-bearing.
+fn conversion_fee(minted: Uint128) -> Uint128 {
+    minted.multiply_ratio(1u128, 10u128)
 }
 fn finish_conversion(deps: DepsMut, env: &Env, ctx: ErisConversion, current_balance: Uint128) -> StdResult<Response> {
     let minted = ctx.minted.ok_or_else(|| StdError::generic_err("Missing minted amount."))?;
-    let fee = conversion_fee(&ctx,minted)?;
+    let fee = conversion_fee(minted);
     let net = minted.checked_sub(fee)?;
     if amp_balance(deps.as_ref(), &env.contract.address)? != ctx.token_before.checked_add(net)?
         || amp_balance(deps.as_ref(), &cosmwasm_std::Addr::unchecked(CONFIG.load(deps.storage)?.protocol_fee_recipient))? != ctx.fee_before.checked_add(fee)?
-        || current_balance != ctx.native_before.checked_sub(ctx.reward_uluna.checked_sub(ctx.retained_uluna)?)?
+        || current_balance != ctx.native_before.checked_sub(ctx.reward_uluna)?
         || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
         return Err(StdError::generic_err("Final reward transfer reconciliation failed."));
     }
     let updated = ACCOUNTED_AMP.load(deps.storage)?.checked_add(net)?;
     ACCOUNTED_AMP.save(deps.storage, &updated)?;
     REWARD_POOL.save(deps.storage, &Uint128::zero())?;
-    let retained=bounty_reserve(deps.storage)?.checked_add(ctx.retained_uluna)?;
-    DRAW_BOUNTY_RESERVE.save(deps.storage,&retained)?;
     ERIS_CONVERSION.remove(deps.storage);
     Ok(Response::new().add_attribute("action", "reward_conversion_complete")
-        .add_attribute("spent_uluna", ctx.reward_uluna.checked_sub(ctx.retained_uluna)?.to_string())
-        .add_attribute("bounty_retained_uluna",ctx.retained_uluna.to_string())
+        .add_attribute("spent_uluna", ctx.reward_uluna.to_string())
         .add_attribute("jackpot_added_amp", net.to_string())
         .add_attribute("protocol_fee_amp", fee.to_string()))
 }
@@ -1732,7 +1705,7 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
             if ctx.minted.is_some() || REWARD_POOL.load(deps.storage)? != ctx.reward_uluna {
                 return Err(StdError::generic_err("Unexpected conversion state."));
             }
-            let expected_native = ctx.native_before.checked_sub(ctx.reward_uluna.checked_sub(ctx.retained_uluna)?)
+            let expected_native = ctx.native_before.checked_sub(ctx.reward_uluna)
                 .map_err(|_| StdError::generic_err("Reward debit underflow."))?;
             if current_balance != expected_native {
                 return Err(StdError::generic_err("Eris native debit mismatch."));
@@ -1742,7 +1715,7 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
             if minted.is_zero() { return Err(StdError::generic_err("Eris minted zero ampLUNA.")); }
             ctx.minted = Some(minted);
             ERIS_CONVERSION.save(deps.storage, &ctx)?;
-            let fee = conversion_fee(&ctx,minted)?;
+            let fee = conversion_fee(minted);
             if fee.is_zero() {
                 return finish_conversion(deps, &env, ctx, current_balance);
             }
@@ -1875,7 +1848,6 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::GetConfig {} => to_json_binary(&CONFIG.load(deps.storage)?),
         QueryMsg::JackpotBalance {} => to_json_binary(&jackpot_balance(deps, &env)?),
         QueryMsg::GetRewardReserve {} => to_json_binary(&REWARD_POOL.may_load(deps.storage)?.unwrap_or_default()),
-        QueryMsg::GetDrawBounty {} => to_json_binary(&bounty_reserve(deps.storage)?),
         QueryMsg::GetPassMetadata { token_id } => to_json_binary(&PassMetadataResponse {
             token_id,
             metadata: PASS_METADATA.load(deps.storage, token_id)?,
@@ -2455,13 +2427,12 @@ mod added_security_tests {
         deps.querier.update_balance(env.contract.address.to_string(), coins(90_000_000, "uluna"));
         assert!(execute(deps.as_mut(), env.clone(), mock_info(USER_A, &[]),
             ExecuteMsg::ClaimRedemption { token_id: 1 }).is_err());
-        DRAW_BOUNTY_RESERVE.save(deps.as_mut().storage,&Uint128::new(10_000_000)).unwrap();
-        for liquid in [190_000_000,199_999_999] {
+        for liquid in [180_000_000,189_999_999] {
             deps.querier.update_balance(env.contract.address.to_string(), coins(liquid,"uluna"));
             assert!(execute(deps.as_mut(),env.clone(),mock_info(USER_A,&[]),
                 ExecuteMsg::ClaimRedemption{token_id:1}).is_err());
         }
-        deps.querier.update_balance(env.contract.address.to_string(), coins(200_000_000,"uluna"));
+        deps.querier.update_balance(env.contract.address.to_string(), coins(190_000_000,"uluna"));
         let response = execute(deps.as_mut(), env, mock_info(USER_A, &[]),
             ExecuteMsg::ClaimRedemption { token_id: 1 }).unwrap();
         match &response.messages[0].msg {
