@@ -1,0 +1,17 @@
+{
+  "name": "hunter-pass-bot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node keeper.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@cosmjs/proto-signing": "0.38.1",
+    "@cosmjs/cosmwasm-stargate": "0.38.1",
+    "@cosmjs/stargate": "0.38.1",
+    "@cosmjs/crypto": "0.38.1"
+  }
+}

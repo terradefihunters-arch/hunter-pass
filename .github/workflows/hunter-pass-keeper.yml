@@ -1,0 +1,58 @@
+name: Hunter Pass keeper
+on:
+  schedule:
+    - cron: '17 5 * * *'
+    - cron: '37 15 * * 0'
+    - cron: '5 16 * * 0'
+    - cron: '11 19 * * 0'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [draw, daily]
+        default: draw
+permissions:
+  contents: read
+concurrency:
+  group: hunter-pass-keeper
+  cancel-in-progress: false
+jobs:
+  keeper:
+    if: github.ref == 'refs/heads/main' && vars.HUNTER_PASS_KEEPER_ENABLED == 'true'
+    environment: hunter-pass-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Check reviewed revision
+        env:
+          REVISION: ${{ vars.HUNTER_PASS_RELEASE_SHA }}
+        run: |
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.HUNTER_PASS_RELEASE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build keeper
+        working-directory: contracts
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          cc -O3 -Wall -Wextra hunter_vdf.c -o hunter_vdf -lcrypto
+      - name: Run keeper
+        working-directory: contracts
+        env:
+          HUNTER_PASS_LIVE: 'true'
+          RPC_URL: ${{ vars.HUNTER_PASS_RPC_URL }}
+          CONTRACT_ADDRESS: ${{ vars.HUNTER_PASS_CONTRACT_ADDRESS }}
+          BOT_ADDRESS: ${{ vars.HUNTER_PASS_BOT_ADDRESS }}
+          BOT_MNEMONIC: ${{ secrets.HUNTER_PASS_BOT_MNEMONIC }}
+          CODE_ID: ${{ vars.HUNTER_PASS_CODE_ID }}
+          CODE_CHECKSUM: ${{ vars.HUNTER_PASS_CODE_CHECKSUM }}
+          GAS_PRICE: ${{ vars.HUNTER_PASS_GAS_PRICE }}
+          MAX_TX_FEE_ULUNA: ${{ vars.HUNTER_PASS_MAX_TX_FEE_ULUNA }}
+          MAX_RUN_FEE_ULUNA: ${{ vars.HUNTER_PASS_MAX_RUN_FEE_ULUNA }}
+          PROOF_RPC_URLS: ${{ vars.HUNTER_PASS_PROOF_RPC_URLS }}
+          KEEPER_MODE: ${{ inputs.mode || ((github.event.schedule == '17 5 * * *' || github.event.schedule == '37 15 * * 0') && 'daily' || 'draw') }}
+        run: node keeper.mjs

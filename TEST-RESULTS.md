@@ -38,3 +38,7 @@ This is a local verification report, not a GitHub Actions run or a release appro
 ## Fee wallet update · 18 December 2026
 
 The six local checks above passed again, along with one new mocked test. Only the admin could change the fee wallet. Empty and self addresses were rejected. The change moved no funds. The next simulated conversion directed 10 of 100 new ampLUNA units to the new wallet and credited 90 to the jackpot. No live transactions were made.
+
+## Keeper compatibility · 18 December 2026
+
+Six mocked keeper scenarios passed locally (daily maintenance, Sunday draw timing, existing challenge, concurrent settlement, short-challenge rejection and consecutive block selection). The restored C prover now uses the contract modulus. Its 65,536-step output passed the Rust short verifier and was rejected by the long verifier as expected. The separate Rust harness passed 21 checks including this compatibility check. Missing configuration stopped signing. No mainnet deployment, signed transaction, full-length proof or scheduled production run was tested.
