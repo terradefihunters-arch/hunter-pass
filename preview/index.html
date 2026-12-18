@@ -34,7 +34,7 @@ aside p,section>p,details p{margin-top:10px}.actions{margin-top:16px;gap:8px}.ac
 <g transform="translate(371 150) rotate(-21)"><circle r="245" fill="url(#halo)"/><g id="stars"/><g id="orbit" fill="none" stroke="#ffd992"/><circle r="120" fill="url(#sphere)" stroke="#fbc673" stroke-width="1.5"/><g clip-path="url(#clip)" style="mix-blend-mode:overlay"><rect x="-125" y="-125" width="250" height="250" filter="url(#grain)"/></g><g id="rings" fill="none" stroke="#ffdc91"/><circle cx="-213" cy="23" r="8" fill="url(#sphere)"/><circle cx="198" cy="-66" r="14" fill="url(#sphere)"/></g></svg>
 <div class="front"><div class="label">WEEKLY JACKPOT</div><h1><b id="prize">900</b> <span>ampLUNA</span></h1><small id="usd"></small>
 <div class="metrics"><div><small>Total staked</small><b id="stake"></b></div><div><small>Active NFTs</small><b id="active"></b></div></div>
-<div class="schedule"><div><small id="next"></small><strong id="clock"></strong></div><div class="track"><div>16:00<i></i><small>Mint closes</small></div><div class="gold">18:00 UTC<i></i><small>Draw</small></div><div>20:00<i></i><small>Mint opens</small></div></div></div></div></div>
+<div class="schedule"><div><small id="next"></small><strong id="clock"></strong></div><div class="track"><div>16:00<i></i><small>Mint closes</small></div><div class="gold">18:00 UTC<i></i><small>Draw</small></div><div>22:00<i></i><small>Mint opens</small></div></div></div></div></div>
 <section class="result"><div><h2>Winning numbers</h2><p id="last"></p></div><div id="winning" class="balls"></div><a class="gold" href="#past" id="winners"></a></section>
 <div class="layout"><section id="new"><div class="row"><h2>Mint Hunter Pass</h2><span id="state" class="badge"></span></div><p>Pick 6 different numbers from 1 to 53.</p><div id="grid"></div>
 <div class="row"><b id="count"></b><div><button id="clear">Clear</button> <button id="random">Quick pick</button></div></div>
@@ -47,11 +47,11 @@ aside p,section>p,details p{margin-top:10px}.actions{margin-top:16px;gap:8px}.ac
 <section id="past"><div class="row"><h2>Weekly draw results</h2><small>Last 4 weeks · UTC</small></div><div id="records"></div></section>
 <details open><summary>How Hunter Pass works</summary>
 <p>Mint a pass for 100 LUNA and pick six permanent numbers. Each pass enters every week, even after a win.</p>
-<p>Draws take place on Sundays at 18:00 UTC. Minting closes at 16:00 UTC and reopens at 20:00 UTC. Donations remain available throughout.</p>
+<p>Draws take place on Sundays at 18:00 UTC. Minting closes at 16:00 UTC and reopens at 22:00 UTC, four hours after the scheduled draw. Donations remain available throughout.</p>
 <p>All six numbers must match. Winning passes split the jackpot equally. If nobody wins, the prize rolls over. The demo adds 900 ampLUNA in simulated rewards each week.</p>
 <p>Donations increase the permanently staked balance. Only staking rewards can contribute to future prizes. The demo uses a fixed reward and an illustrative rate of $0.06736 per ampLUNA.</p>
 <p>This simulation runs in your browser using your device clock. No wallet, real transfers, block hashes or VDF proofs are involved.</p></details>
-<details><summary>Preview the draw schedule</summary><p>Actions are disabled in time preview. Reload to return to your device clock.</p><div class="actions"><select id="mode" aria-label="Demo time"><option value="">Device time</option><option value="15">Sunday 15:59 UTC</option><option value="16">Sunday 16:00 UTC</option><option value="18">Sunday 18:00 UTC</option><option value="20">Sunday 20:00 UTC</option></select></div></details>
+<details><summary>Preview the draw schedule</summary><p>Actions are disabled in time preview. Reload to return to your device clock.</p><div class="actions"><select id="mode" aria-label="Demo time"><option value="">Device time</option><option value="15">Sunday 15:59 UTC</option><option value="16">Sunday 16:00 UTC</option><option value="18">Sunday 18:00 UTC</option><option value="20">Sunday 20:00 UTC</option><option value="2159">Sunday 21:59 UTC</option><option value="22">Sunday 22:00 UTC</option></select></div></details>
 <footer>Hunter Pass · Terra demo · No real funds</footer></main><div hidden id="toast" role="status"></div>
 <script>
 'use strict';
@@ -67,7 +67,7 @@ for(let i=0;i<58;i++){
 const H=3600000,W=168*H,base=Date.UTC(1970,0,4,18);
 function schedule(t){
  const last=base+Math.floor((t-base)/W)*W,next=last+W;
- return {last,next,locked:t>=next-2*H||t<last+2*H};
+ return {last,next,locked:t>=next-2*H||t<last+4*H};
 }
 const date=t=>new Date(t).toLocaleDateString('en-US',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'});
 function pick(rand=Math.random){
@@ -88,6 +88,7 @@ const balls=n=>n.map(x=>'<b>'+x+'</b>').join('');
 const demo=()=>$('mode').value!=='';
 function now(){
  const v=+$('mode').value;
+ if(v===2159)return start+W+4*H-60000;
  return v?start+W+(v-18)*H+(v===15?59*60000:0):Date.now();
 }
 function results(last){
@@ -117,7 +118,7 @@ function update(){
  $('random').disabled=off;$('clear').disabled=off||!selected.size;
  $('mint').disabled=off||selected.size!==6||balance()<100;
  $('mint').textContent=locked?'Minting closed':demo()?'Time preview':balance()<100?'Insufficient demo balance':'Mint Pass · 100 LUNA';
- $('hint').textContent=locked?'Minting reopens at 20:00 UTC.':'Your numbers stay the same for every draw.';
+ $('hint').textContent=locked?'Minting reopens at 22:00 UTC.':'Your numbers stay the same for every draw.';
 }
 function tick(){
  const t=now(),{last,next,locked}=schedule(t);

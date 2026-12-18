@@ -4,7 +4,7 @@ This branch requires a fresh instantiation. Do not migrate a live contract. Phoe
 
 ## Chain integration required
 
-- Sunday 16:00 UTC freezes eligible NFTs and owners. Minting and transfers resume at 20:00 UTC even if settlement is pending.
+- Sunday 16:00 UTC freezes eligible NFTs and owners. Minting and transfers resume at Sunday 22:00 UTC (Monday 01:00 in Türkiye), four hours after the scheduled draw, even if settlement is pending. Burn, unbond and claim stay independent of this window.
 - At Sunday 18:00 UTC use the last finalized block **strictly before** the boundary. The consensus host must authenticate adjacent block headers H and H+1 with time(H) < scheduled_at <= time(H+1) and take H's canonical 32-byte block ID hash. No wallet or contract manager supplies entropy.
 - A required native chain integration must invoke Wasm sudo with scheduled_at, prior_height, prior_time, next_time (times in integer UTC Unix seconds) and prior_hash (base64). It must retry the SAME historical anchor after failures. No such integration is provided or confirmed on Terra. A normal contract deployment cannot schedule this itself. Sudo is a privileged trust boundary. The contract checks schedule and shape, not header authenticity or adjacency. Privileged forgery or validator bias cannot be ruled out. Never expose an arbitrary sudo relay.
 - The contract hashes the fixed domain HunterPass/block-vdf/v2, length-prefixed chain ID and contract address, week, scheduled time, prior height and hash. Lengths and integers are unsigned 64-bit big-endian. No caller or proof submission time enters the seed. The first accepted challenge stays fixed. No active entries means the pot rolls over. There is no commitment, reveal or public start message.

@@ -45,11 +45,11 @@ const TERRA_UNBONDING_SECS: u64 = 21 * 86_400;
 const LAST_REDELEGATION_AT: Item<u64> = Item::new("last_redelegation_at_v1");
 const DRAW_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 // Immutable worldwide calendar: Sunday 18:00 UTC, no daylight-saving adjustment.
-// Mint and transfers pause only Sunday 16:00–20:00 UTC; exits remain open.
+// Mint and transfers pause only Sunday 16:00–22:00 UTC; exits remain open.
 const DAY_SECS: u64 = 86_400;
 const DRAW_HOUR_UTC: u64 = 18;
 const MINT_CLOSE_BEFORE_SECS: u64 = 2 * 3_600;
-const MINT_CLOSE_AFTER_SECS: u64 = 2 * 3_600;
+const MINT_CLOSE_AFTER_SECS: u64 = 4 * 3_600;
 
 fn sunday_evening_draw(day: u64) -> u64 {
     day * DAY_SECS + DRAW_HOUR_UTC * 3_600
@@ -81,7 +81,7 @@ fn sunday_mint_closed(now: u64) -> bool {
 
 fn ensure_entries_open(now: u64, _next_draw_at: u64, _pending: bool) -> StdResult<()> {
     if sunday_mint_closed(now) {
-        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 16:00 to 20:00 UTC."));
+        return Err(StdError::generic_err("Mint and NFT transfer are closed Sunday 16:00 to 22:00 UTC."));
     }
     Ok(())
 }
@@ -2477,7 +2477,8 @@ mod fixed_sunday_schedule_tests {
             assert!(is_scheduled_draw(draw));
             assert_eq!(draw % DAY_SECS, 18 * 3600);
             assert!(sunday_mint_closed(draw - 7200));
-            assert!(!sunday_mint_closed(draw + 7200));
+            assert!(sunday_mint_closed(draw + 7200));
+            assert!(!sunday_mint_closed(draw + 14400));
         }
     }
 
@@ -2490,10 +2491,11 @@ mod fixed_sunday_schedule_tests {
             assert_eq!(draw % DAY_SECS, 18 * 3600);
             assert!(ensure_entries_open(draw - 7201, draw, false).is_ok());
             assert!(ensure_entries_open(draw - 7200, draw, false).is_err());
-            assert!(ensure_entries_open(draw + 7199, next_sunday_draw(draw).unwrap(), false).is_err());
-            assert!(ensure_entries_open(draw + 7200, next_sunday_draw(draw).unwrap(), false).is_ok());
-            assert!(ensure_entries_open(draw + 7200, next_sunday_draw(draw).unwrap(), true).is_ok());
-            assert!(ensure_entries_open(draw + 7200, draw, false).is_ok());
+            assert!(ensure_entries_open(draw + 7200, next_sunday_draw(draw).unwrap(), false).is_err());
+            assert!(ensure_entries_open(draw + 14399, next_sunday_draw(draw).unwrap(), false).is_err());
+            assert!(ensure_entries_open(draw + 14400, next_sunday_draw(draw).unwrap(), false).is_ok());
+            assert!(ensure_entries_open(draw + 14400, next_sunday_draw(draw).unwrap(), true).is_ok());
+            assert!(ensure_entries_open(draw + 14400, draw, false).is_ok());
 
         }
     }
@@ -2520,7 +2522,9 @@ mod fixed_sunday_schedule_tests {
         sudo(deps.as_mut(), env.clone(), mock_anchor(&env,DRAW)).unwrap();
         assert_eq!(CONFIG.load(deps.as_ref().storage).unwrap().next_draw_at, next_sunday_draw(DRAW).unwrap());
         assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).is_err());
-        env.block.time = Timestamp::from_seconds(DRAW + 7200);
+        env.block.time = Timestamp::from_seconds(DRAW + 14399);
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("alice", &mint_funds), ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).is_err());
+        env.block.time = Timestamp::from_seconds(DRAW + 14400);
         execute(deps.as_mut(), env, mock_info("alice", &mint_funds), ExecuteMsg::MintPass { numbers: [1, 2, 3, 4, 5, 6] }).unwrap();
     }
 }
