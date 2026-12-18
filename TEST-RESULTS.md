@@ -19,3 +19,18 @@ test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 ```
 
 This is a local verification report, not a GitHub Actions run or a release approval.
+
+## Additional local checks · 18 December 2026
+
+**6 passed · 0 failed** on [fbc0974](https://github.com/terradefihunters-arch/hunter-pass/commit/fbc0974dc017ff4243df08e8714596ceefc8d858). These checks used a temporary Rust test harness with mocked balances and contract responses. The unmodified contract compiled with `cargo test --locked --lib` and reported zero built-in unit tests. The six checks below ran separately. The earlier simulator suite was not rerun.
+
+| Check | Observed result |
+| --- | --- |
+| Number entry | Rejected duplicates, 0 and 54. Accepted and sorted a valid set containing 1 and 53. |
+| Number selection | All 10,000 deterministic samples contained six distinct numbers in 1–53. This checks range and uniqueness only. |
+| Sunday schedule | Entries closed at 16:00 UTC and reopened at 22:00 UTC. At the cutoff, the next cutoff advanced one week. |
+| Prize allocation | Only owners recorded strictly before cutoff qualified. Two matching passes received payment instructions for 50 units each from 101. One unit remained. No match preserved the full pot. |
+| Exit | Unbonding was blocked before day 4. A 90 LUNA claim was allowed once, 21 days after unbonding began. Reward and jackpot accounting stayed unchanged. |
+| Principal reserve | Conversion was blocked when spending the rewards would leave the matured principal one micro-LUNA short. |
+
+**Still open** — The contract uses 4,294,967,296 VDF steps. The earlier short proof does not establish full proof timing or gas costs. Live Eris behavior and end-to-end draw automation remain unverified. This build accepts only the local chain.
