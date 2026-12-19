@@ -75,13 +75,40 @@ function pick(rand=Math.random){
  return Array.from({length:6},()=>pool.splice(Math.floor(rand()*pool.length),1)[0]).sort((a,b)=>a-b);
 }
 const start=schedule(Date.now()).last;
-let data={start,donations:0,tickets:[{id:299,n:[4,11,23,31,42,50],from:start},{id:300,n:[7,16,25,33,45,53],from:start}]};
-const key='hunter-terra-demo-v3';
-try{const saved=JSON.parse(localStorage.getItem(key));if(saved)data=saved}catch{}
+// Use a fixed Sunday for the sample draw, independent of first visit.
+const epoch=Date.UTC(2026,11,13,18),key='hunter-terra-demo-v3';
+function loadWallet(saved=JSON.parse(localStorage.getItem(key))){
+ const wallet=saved||{micro:0,tickets:[{id:299,n:[4,11,23,31,42,50]},{id:300,n:[7,16,25,33,45,53]}]};
+ wallet.micro??=Math.round((wallet.donations||0)*1e6);
+ for(const ticket of wallet.tickets)if(ticket.id===299||ticket.id===300)ticket.from=epoch;
+ return wallet;
+}
+let data=loadWallet(null);
 let selected=new Set(),timer,previous='';
 function notify(msg){$('toast').textContent=msg;$('toast').hidden=false;clearTimeout(timer);timer=setTimeout(()=>$('toast').hidden=true,3500)}
-function save(){try{localStorage.setItem(key,JSON.stringify(data))}catch{notify('Storage unavailable. Changes will last for this session only.')}previous='';tick()}
-if(data.micro===undefined)data.micro=data.donations*1e6;
+function sync(){
+ try{data=loadWallet()}catch{notify('Demo storage unavailable. Enable site storage to save changes.');return}
+ previous='';tick();
+}
+window.addEventListener('storage',e=>{if(e.key===key||e.key===null)sync()});
+window.addEventListener('pageshow',sync);
+let busy=false;
+async function transact(change){
+ if(busy||demo())return;
+ if(!navigator.locks)return notify('Open this demo in a browser that supports Web Locks.');
+ busy=true;
+ try{
+  await navigator.locks.request(key,()=>{
+   data=loadWallet();
+   if(demo())return;
+   const message=change();
+   if(!message)return;
+   localStorage.setItem(key,JSON.stringify(data));
+   notify(message);
+  });
+ }catch{notify('Could not save demo changes. Check browser storage.')}
+ finally{busy=false;sync()}
+}
 const staked=()=>((298+data.tickets.length)*100000000+data.micro)/1e6;
 const balance=()=>((1000-(data.tickets.length-2)*100)*1e6-data.micro)/1e6;
 const balls=n=>n.map(x=>'<b>'+x+'</b>').join('');
@@ -93,8 +120,8 @@ function now(){
 }
 function results(last){
  let jackpot=0,html='';
- for(let t=Math.min(data.start,last-3*W);t<=last;t+=W){
- const week=(t-data.start)/W;
+ for(let t=last-4*W;t<=last;t+=W){
+ const week=(t-epoch)/W;
  const n=week===0?[7,16,25,33,45,53]:pick(generator(t/W*456713|0));
  let ids=data.tickets.filter(o=>o.from<=t&&o.n.join()==n.join()).map(o=>o.id);
  if(week!==0&&week%3!==1)ids.push(1+Math.abs(week*71)%298);
@@ -145,15 +172,15 @@ for(let i=1;i<=53;i++){
 $('mode').onchange=()=>{tick();$('new').scrollIntoView({block:'center'})};
 $('clear').onclick=()=>{selected.clear();update()};
 $('random').onclick=()=>{selected=new Set(pick());update()};
-$('mint').onclick=()=>{
+$('mint').onclick=()=>transact(()=>{
  const s=schedule(Date.now());
- if(demo()||s.locked||balance()<100||selected.size!==6)return tick();
+ if(s.locked||balance()<100||selected.size!==6)return;
  const id=299+data.tickets.length;
  data.tickets.push({id,n:[...selected].sort((a,b)=>a-b),from:s.next});
- selected.clear();notify('Demo NFT #'+id+' minted.');save();
-};
+ selected.clear();return 'Demo NFT #'+id+' minted.';
+});
 function donation(){
- const value=$('amount').value.trim();
+ const value=$('amount').value.trim().replace(',','.');
  if(!/^\d{1,4}(\.\d{1,6})?$/.test(value))return 0;
  const [whole,part='']=value.split('.');
  return Number(whole)*1000000+Number(part.padEnd(6,'0'));
@@ -166,9 +193,14 @@ function project(){
 }
 $('amount').oninput=project;
 $('donate').onsubmit=e=>{
- e.preventDefault();const micro=donation();
- if(demo()||!micro||micro>Math.round(balance()*1e6))return;
- data.micro+=micro;$('amount').value='';notify(fmt(micro/1e6)+' LUNA added to the demo stake.');save();
+ e.preventDefault();
+ const micro=donation();
+ if(!micro)return;
+ transact(()=>{
+  if(micro>Math.round(balance()*1e6))return;
+  data.micro+=micro;$('amount').value='';
+  return fmt(micro/1e6)+' LUNA added to the demo stake.';
+ });
 };
-tick();setInterval(tick,1000);document.addEventListener('visibilitychange',tick);
+sync();tick();setInterval(tick,1000);document.addEventListener('visibilitychange',sync);
 </script></html>
