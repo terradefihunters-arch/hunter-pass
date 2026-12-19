@@ -1,40 +1,174 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark">
-<meta name="description" content="Hunter Pass, a Terra staking jackpot prototype. Source and local review build.">
-<title>Hunter Pass</title>
+<!doctype html><html lang="en"><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Hunter Pass · Terra</title>
 <style>
-:root{color-scheme:dark;--bg:#14110e;--panel:#201a15;--line:#493925;--text:#f8eedf;--muted:#c9b9a3;--gold:#ffcb78}
-*{box-sizing:border-box}
-body{margin:0;background:radial-gradient(ellipse at 82% 0,#322419 0,transparent 45%),var(--bg);color:var(--text);font:1rem/1.55 system-ui,sans-serif;min-height:100vh}
-main,footer{width:min(100% - 2rem,58rem);margin:auto}
-header{padding:clamp(2.5rem,9vw,6rem) 0 2.25rem}
-small{color:var(--gold);font-size:.875rem;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
-h1{font-size:clamp(3rem,10vw,6rem);letter-spacing:-.07em;line-height:1;margin:.25em 0}
-h2{font-size:1.1rem;margin:0 0 .35rem}
-p{color:var(--muted);margin:.35rem 0}
-header p{max-width:36rem;font-size:1.1rem}
-section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}
-article{border:1px solid var(--line);border-radius:.8rem;padding:1.15rem;background:var(--panel)}
-a{color:var(--gold);text-underline-offset:.24em}
-a:focus-visible{outline:2px solid var(--gold);outline-offset:4px}
-footer{padding:1.4rem 0 2.5rem}
-@media(max-width:32rem){section{grid-template-columns:1fr}header{padding-top:2.5rem}}
+*{box-sizing:border-box}body{margin:0;background:#090b10;color:#f6f6f8;font:16px/1.48 Arial,sans-serif;--gold:#ffcf78;--line:#292c35;--dim:#adb1be;color-scheme:dark}
+main,header{width:min(1120px,93%);margin:auto}header,.row,nav,.logo,.actions{display:flex;align-items:center;gap:14px}header,.row{justify-content:space-between}header{height:82px}.logo{font-size:19px;letter-spacing:2px;font-weight:900;gap:10px}nav{gap:28px}a{color:#ccd0db;text-decoration:none;font-size:14px}a:hover,summary:hover{color:var(--gold)}
+button,input,select{font:inherit;color:inherit;padding:10px 15px;border:1px solid #393c46;border-radius:10px;background:#1c1f28;min-width:0}button,select,summary{cursor:pointer}button{font-weight:600;font-size:14px}button:hover:enabled{border-color:var(--gold)}button:disabled{opacity:.45;cursor:default}button:focus-visible,a:focus-visible{outline:3px solid skyblue}
+small,.sub,p,footer{color:var(--dim);font-size:14px}h2,h3,p{margin:0}h2{font-size:21px;letter-spacing:-.5px}h3{font-size:16px}.gold,.label{color:var(--gold)}.label{font-size:13px;font-weight:bold;letter-spacing:2px}.hero,section,aside,details{border:1px solid var(--line);border-radius:20px;background:#12151d;padding:25px;margin-bottom:18px}
+.hero{background:linear-gradient(112deg,#221d18,#14151d 50%,#1a181a);overflow:hidden;position:relative;border-color:#493a29;padding:34px}
+#art{position:absolute;right:-4%;top:0;height:100%;width:64%;pointer-events:none}.front{position:relative}
+h1{font-size:clamp(40px,5.6vw,74px);letter-spacing:-3px;margin:8px 0 0;line-height:1.15;color:#fff5df}h1 span{font-size:.5em;letter-spacing:-1px;color:var(--gold)}
+.metrics{display:flex;gap:40px;margin-top:34px}.metrics div+div{border-left:1px solid #ffffff26;padding-left:40px}.metrics b{display:block;font-size:21px;margin-top:4px}
+.schedule{display:grid;grid-template-columns:1fr 1.55fr;align-items:center;gap:25px;background:#0b0c11d9;border:1px solid #ffffff19;border-radius:14px;margin-top:28px;padding:18px 24px}
+#clock{font:600 29px monospace;display:block;letter-spacing:1px;margin-top:4px}.track{display:flex;justify-content:space-between;position:relative;text-align:center;font-size:14px}.track:before{content:'';position:absolute;left:10%;right:10%;top:30px;height:2px;background:linear-gradient(90deg,#786242,#ffc56b,#786242)}.track div{width:25%}.track i{display:block;width:10px;height:10px;background:var(--gold);border-radius:50%;margin:6px auto 8px;position:relative;box-shadow:0 0 0 4px #252023}.track div:nth-child(2) i{box-shadow:0 0 16px #ffc766,0 0 0 4px #533e22}
+.badge{font-size:13px;color:#83e2b3;background:#18322a;border-radius:20px;padding:6px 12px}.closed{background:#402722;color:#ffb69d}
+.balls{display:flex;gap:clamp(5px,1vw,12px)}.balls b{display:grid;place-items:center;width:clamp(34px,4.4vw,52px);aspect-ratio:1;border-radius:50%;font-size:20px;color:#271d12;background:radial-gradient(circle at 35% 20%,#fff1cb,#ffc669 60%,#bd792e);box-shadow:inset 0 0 0 2px #ffe5a888,0 4px 9px #0005}
+.result{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:20px 26px}.result p{margin-top:5px}
+.layout{display:grid;grid-template-columns:1.43fr 1fr;gap:18px;align-items:start}.layout>*{min-width:0}
+#grid{display:grid;grid-template-columns:repeat(9,1fr);gap:7px;margin:18px 0}#grid button{padding:0;height:44px;font-size:16px}#grid button[aria-pressed=true],.primary{background:var(--gold);color:#20170d;border-color:transparent}.primary:hover:enabled{background:#ffe0a6}#mint{width:100%;margin-top:16px;font-size:16px;padding:14px}
+.ticket{background:linear-gradient(115deg,#242632,#181b24);border:1px solid #343745;border-radius:12px;margin-top:14px;padding:16px}.ticket .balls{margin-top:13px;gap:7px}.ticket .balls b{font-size:15px;background:#11141c;border:1px solid #41434d;box-shadow:none;color:white;width:36px}
+aside p,section>p,details p{margin-top:10px}.actions{margin-top:16px;gap:8px}.actions input{width:100%;flex:1}.actions button{white-space:nowrap}#records article{padding:18px 0;border-top:1px solid var(--line);margin-top:16px}#records article:last-child{padding-bottom:0}article p{margin-top:10px;overflow-wrap:anywhere}article .balls b{width:36px;font-size:15px}summary{font-weight:bold}footer{text-align:center;padding:10px 0 32px}#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);padding:14px 20px;color:#161514;background:#ffdc99;border-radius:12px;width:max-content;max-width:92%;box-shadow:0 10px 30px #0008}select{font-size:14px;max-width:100%}
+@media(max-width:900px){nav{display:none}.layout{grid-template-columns:1fr}.result{flex-wrap:wrap}.hero{padding:22px}.schedule{grid-template-columns:1fr;text-align:center;gap:16px}.balls b{width:44px}#art{height:65%}}
+@media(max-width:600px){header{height:68px}.logo{font-size:15px;letter-spacing:1px}.logo svg{width:30px}header small{font-size:12px}.hero,section,aside,details{padding:16px;border-radius:16px;margin-bottom:12px}#art{height:160px;width:65%;right:-17%;opacity:.68}.metrics{gap:18px;margin-top:25px}.metrics div+div{padding-left:18px}.metrics b{font-size:17px}.schedule{margin-top:18px;padding:14px 5px}.track div{width:32%}.track small{font-size:12px}.row{gap:8px;flex-wrap:wrap}.balls{width:100%;justify-content:space-between}.balls b,article .balls b,.ticket .balls b{width:min(11vw,43px);font-size:16px}#grid{grid-template-columns:repeat(7,1fr);gap:5px}#grid button{height:40px;font-size:14px}h2{font-size:18px}.layout{gap:0}.result{gap:10px}button{padding:10px}.ticket{padding:10px}.badge{padding:5px 8px}.actions{flex-wrap:wrap}.actions input{min-width:90px}}
+@media(max-width:360px){#art{right:-23%;opacity:.48} .label{letter-spacing:1px}}
 </style>
-</head>
-<body>
+<header><div class="logo"><svg width="38" height="38" viewBox="0 0 40 40" fill="#ffcf78"><path d="M2 4l12 6v9l12-6v-3l12-6-5 27-9 6 2-16-12 6 1 10-9-6z"/></svg>HUNTER PASS</div><nav><a href="#new">Mint Pass</a><a href="#mine">My NFTs</a><a href="#past">Results</a></nav><small><b class="gold">DEMO</b> · <span id="balance"></span></small></header>
 <main>
-<header><small>Terra · Local review</small><h1>Hunter Pass</h1><p>A weekly staking jackpot prototype. Not live: there is no wallet connection, minting or live draw.</p></header>
-<section aria-label="Hunter Pass overview">
-<article><h2>Pass</h2><p>100 LUNA staked. Pick six distinct numbers from 1 to 53.</p></article>
-<article><h2>Weekly draw</h2><p>Sunday UTC: entries close at 16:00. Settlement opens at 18:00. Entries reopen at 22:00.</p></article>
-<article><h2>Jackpot</h2><p>Staking rewards fund the prize. No live results or winners to show.</p></article>
-<article><h2>Code</h2><p><a href="https://github.com/terradefihunters-arch/hunter-pass">GitHub repository</a> · <a href="https://github.com/terradefihunters-arch/hunter-pass/blob/main/contracts/release/hunter_pass_local_only.wasm">Local WASM</a></p></article>
-</section>
-</main>
-<footer><p>Review build only. No real funds.</p></footer>
-</body>
-</html>
+<div class="hero">
+<svg id="art" viewBox="0 0 680 400" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<defs>
+<radialGradient id="halo"><stop stop-color="#ffa732" stop-opacity=".55"/><stop offset="1" stop-color="#d78b29" stop-opacity="0"/></radialGradient>
+<radialGradient id="sphere" cx=".23" cy=".15" r=".85"><stop stop-color="#ffeda5"/><stop offset=".27" stop-color="#c67b25"/><stop offset=".55" stop-color="#553019"/><stop offset=".84" stop-color="#13111a"/><stop offset="1" stop-color="#050811"/></radialGradient>
+<filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".021 .085" numOctaves="5" seed="5"/><feColorMatrix type="saturate" values="0"/><feComponentTransfer><feFuncR type="linear" slope="3" intercept="-1"/><feFuncG type="linear" slope="3" intercept="-1"/><feFuncB type="linear" slope="3" intercept="-1"/></feComponentTransfer></filter>
+<clipPath id="clip"><circle r="119"/></clipPath>
+</defs>
+<g transform="translate(371 150) rotate(-21)"><circle r="245" fill="url(#halo)"/><g id="stars"/><g id="orbit" fill="none" stroke="#ffd992"/><circle r="120" fill="url(#sphere)" stroke="#fbc673" stroke-width="1.5"/><g clip-path="url(#clip)" style="mix-blend-mode:overlay"><rect x="-125" y="-125" width="250" height="250" filter="url(#grain)"/></g><g id="rings" fill="none" stroke="#ffdc91"/><circle cx="-213" cy="23" r="8" fill="url(#sphere)"/><circle cx="198" cy="-66" r="14" fill="url(#sphere)"/></g></svg>
+<div class="front"><div class="label">WEEKLY JACKPOT</div><h1><b id="prize">900</b> <span>ampLUNA</span></h1><small id="usd"></small>
+<div class="metrics"><div><small>Total staked</small><b id="stake"></b></div><div><small>Active NFTs</small><b id="active"></b></div></div>
+<div class="schedule"><div><small id="next"></small><strong id="clock"></strong></div><div class="track"><div>16:00<i></i><small>Mint closes</small></div><div class="gold">18:00 UTC<i></i><small>Draw</small></div><div>22:00<i></i><small>Mint opens</small></div></div></div></div></div>
+<section class="result"><div><h2>Winning numbers</h2><p id="last"></p></div><div id="winning" class="balls"></div><a class="gold" href="#past" id="winners"></a></section>
+<div class="layout"><section id="new"><div class="row"><h2>Mint Hunter Pass</h2><span id="state" class="badge"></span></div><p>Pick 6 different numbers from 1 to 53.</p><div id="grid"></div>
+<div class="row"><b id="count"></b><div><button id="clear">Clear</button> <button id="random">Quick pick</button></div></div>
+<button class="primary" id="mint">Mint Pass · 100 LUNA</button><p id="hint"></p></section>
+<div><aside><div class="row"><h2>Donate to stake</h2><span class="badge">100% staked</span></div>
+<p>Every LUNA goes directly to the staking pool. Donations are permanent and give you no NFT or extra entries.</p>
+<form id="donate"><div class="actions"><input required type="text" inputmode="decimal" maxlength="12" placeholder="0.00" aria-label="Donation in LUNA" id="amount"> LUNA <button class="primary">Donate &amp; stake</button></div>
+<p id="projection" aria-live="polite"></p></form><p id="total" class="gold"></p></aside>
+<section id="mine"><div class="row"><h2>My NFTs</h2><small id="owned"></small></div><div id="tickets"></div></section></div></div>
+<section id="past"><div class="row"><h2>Weekly draw results</h2><small>Last 4 weeks · UTC</small></div><div id="records"></div></section>
+<details open><summary>How Hunter Pass works</summary>
+<p>Mint a pass for 100 LUNA and pick six permanent numbers. Each pass enters every week, even after a win.</p>
+<p>Draws take place on Sundays at 18:00 UTC. Minting closes at 16:00 UTC and reopens at 22:00 UTC, four hours after the scheduled draw. Donations remain available throughout.</p>
+<p>All six numbers must match. Winning passes split the jackpot equally. If nobody wins, the prize rolls over. The demo adds 900 ampLUNA in simulated rewards each week.</p>
+<p>Donations increase the permanently staked balance. Only staking rewards can contribute to future prizes. The demo uses a fixed reward and an illustrative rate of $0.06736 per ampLUNA.</p>
+<p>The proposed contract uses the first three finalized blocks after the 16:00 UTC cutoff and can settle from 18:00 UTC. This browser simulation uses your device clock, not real block hashes or VDF proofs. No wallet or real funds are involved.</p></details>
+<details><summary>Preview the draw schedule</summary><p>Actions are disabled in time preview. Reload to return to your device clock.</p><div class="actions"><select id="mode" aria-label="Demo time"><option value="">Device time</option><option value="15">Sunday 15:59 UTC</option><option value="16">Sunday 16:00 UTC</option><option value="18">Sunday 18:00 UTC</option><option value="20">Sunday 20:00 UTC</option><option value="2159">Sunday 21:59 UTC</option><option value="22">Sunday 22:00 UTC</option></select></div></details>
+<footer>Hunter Pass · Terra demo · No real funds</footer></main><div hidden id="toast" role="status"></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),fmt=n=>n.toLocaleString('en-US',{maximumFractionDigits:6});
+function generator(seed){return ()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296)}
+const r=generator(89);
+for(let i=0;i<280;i++)$('stars').innerHTML+='<circle cx="'+(r()*670-335)+'" cy="'+(r()*410-205)+'" r="'+(r()*1.35)+'" opacity="'+r()+'" fill="#ffe2a4"/>';
+for(let i=0;i<58;i++){
+ const a=150+r()*130,b=a*.16,opacity=i%7===0?.8:r()*.34;
+ $('orbit').innerHTML+='<ellipse rx="'+a+'" ry="'+b+'" opacity="'+opacity+'"/>';
+ $('rings').innerHTML+='<path d="M-'+a+' 0 A'+a+' '+b+' 0 0 0 '+a+' 0" opacity="'+opacity+'"/>';
+}
+const H=3600000,W=168*H,base=Date.UTC(1970,0,4,18);
+function schedule(t){
+ const last=base+Math.floor((t-base)/W)*W,next=last+W;
+ return {last,next,locked:t>=next-2*H||t<last+4*H};
+}
+const date=t=>new Date(t).toLocaleDateString('en-US',{day:'numeric',month:'long',year:'numeric',timeZone:'UTC'});
+function pick(rand=Math.random){
+ let pool=Array.from({length:53},(_,i)=>i+1);
+ return Array.from({length:6},()=>pool.splice(Math.floor(rand()*pool.length),1)[0]).sort((a,b)=>a-b);
+}
+const start=schedule(Date.now()).last;
+let data={start,donations:0,tickets:[{id:299,n:[4,11,23,31,42,50],from:start},{id:300,n:[7,16,25,33,45,53],from:start}]};
+const key='hunter-terra-demo-v3';
+try{const saved=JSON.parse(localStorage.getItem(key));if(saved)data=saved}catch{}
+let selected=new Set(),timer,previous='';
+function notify(msg){$('toast').textContent=msg;$('toast').hidden=false;clearTimeout(timer);timer=setTimeout(()=>$('toast').hidden=true,3500)}
+function save(){try{localStorage.setItem(key,JSON.stringify(data))}catch{notify('Storage unavailable. Changes will last for this session only.')}previous='';tick()}
+if(data.micro===undefined)data.micro=data.donations*1e6;
+const staked=()=>((298+data.tickets.length)*100000000+data.micro)/1e6;
+const balance=()=>((1000-(data.tickets.length-2)*100)*1e6-data.micro)/1e6;
+const balls=n=>n.map(x=>'<b>'+x+'</b>').join('');
+const demo=()=>$('mode').value!=='';
+function now(){
+ const v=+$('mode').value;
+ if(v===2159)return start+W+4*H-60000;
+ return v?start+W+(v-18)*H+(v===15?59*60000:0):Date.now();
+}
+function results(last){
+ let jackpot=0,html='';
+ for(let t=Math.min(data.start,last-3*W);t<=last;t+=W){
+ const week=(t-data.start)/W;
+ const n=week===0?[7,16,25,33,45,53]:pick(generator(t/W*456713|0));
+ let ids=data.tickets.filter(o=>o.from<=t&&o.n.join()==n.join()).map(o=>o.id);
+ if(week!==0&&week%3!==1)ids.push(1+Math.abs(week*71)%298);
+ jackpot+=900;
+ if(t>=last-3*W){
+ const info=ids.length?ids.map(id=>'<p><b class="gold">NFT #'+id+'</b> · '+fmt(jackpot/ids.length)+' ampLUNA · '+(id>=299?'My demo wallet':'Sample wallet '+id)+' · TX: DEMO-'+Math.floor(t/W)+'-'+id+'</p>').join(''):'<p>No winners. '+fmt(jackpot)+' ampLUNA rolled over.</p>';
+ html='<article><div class="row"><b>'+date(t)+' · 18:00</b><div class="balls">'+balls(n)+'</div></div>'+info+'</article>'+html;
+ if(t===last){$('winning').innerHTML=balls(n);$('last').textContent=date(t)+' · 18:00 UTC';$('winners').textContent=ids.length?ids.length+(ids.length===1?' winning NFT':' winning NFTs'):'Jackpot rolled over'}
+ }
+ if(ids.length)jackpot=0;
+ }
+ $('records').innerHTML=html;$('prize').textContent=fmt(jackpot+900);$('usd').textContent='≈ '+((jackpot+900)*.06736).toFixed(2)+' USD · Estimate';
+}
+function update(){
+ const locked=schedule(now()).locked,off=locked||demo();
+ for(const b of $('grid').children){
+ const on=selected.has(+b.textContent);
+ b.setAttribute('aria-pressed',String(on));b.disabled=off||(!on&&selected.size===6)
+ }
+ $('count').textContent=selected.size+' / 6 selected';
+ $('random').disabled=off;$('clear').disabled=off||!selected.size;
+ $('mint').disabled=off||selected.size!==6||balance()<100;
+ $('mint').textContent=locked?'Minting closed':demo()?'Time preview':balance()<100?'Insufficient demo balance':'Mint Pass · 100 LUNA';
+ $('hint').textContent=locked?'Minting reopens at 22:00 UTC.':'Your numbers stay the same for every draw.';
+}
+function tick(){
+ const t=now(),{last,next,locked}=schedule(t);
+ let seconds=Math.ceil((next-t)/1000);
+ $('clock').textContent=Math.floor(seconds/86400)+ 'd '+[Math.floor(seconds/3600)%24,Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':');
+ const signature=[last,locked,$('mode').value].join();
+ if(signature===previous)return;
+ previous=signature;
+ $('next').textContent=(demo()?'Preview · ':'')+'Next draw · '+date(next);
+ $('state').textContent=(demo()?'Preview · ':'')+(locked?'Mint closed':'Mint open');$('state').className='badge'+(locked?' closed':'');
+ $('balance').textContent=fmt(balance())+' LUNA';
+ $('total').textContent='Your staked donations · '+fmt(data.micro/1e6)+' LUNA';
+ $('active').textContent=298+data.tickets.length;$('stake').textContent=fmt(staked())+' LUNA';
+ $('owned').textContent=data.tickets.length+' NFTs';
+ $('tickets').innerHTML=data.tickets.slice().reverse().map(o=>'<div class="ticket"><div class="row"><b>NFT #'+o.id+'</b><small>Active</small></div><div class="balls">'+balls(o.n)+'</div></div>').join('');
+ $('amount').disabled=demo();project();
+ results(last);update();
+}
+for(let i=1;i<=53;i++){
+ const b=document.createElement('button');b.textContent=i;
+ b.onclick=()=>{if(selected.has(i))selected.delete(i);else if(selected.size<6)selected.add(i);update()};
+ $('grid').append(b)
+}
+$('mode').onchange=()=>{tick();$('new').scrollIntoView({block:'center'})};
+$('clear').onclick=()=>{selected.clear();update()};
+$('random').onclick=()=>{selected=new Set(pick());update()};
+$('mint').onclick=()=>{
+ const s=schedule(Date.now());
+ if(demo()||s.locked||balance()<100||selected.size!==6)return tick();
+ const id=299+data.tickets.length;
+ data.tickets.push({id,n:[...selected].sort((a,b)=>a-b),from:s.next});
+ selected.clear();notify('Demo NFT #'+id+' minted.');save();
+};
+function donation(){
+ const value=$('amount').value.trim();
+ if(!/^\d{1,4}(\.\d{1,6})?$/.test(value))return 0;
+ const [whole,part='']=value.split('.');
+ return Number(whole)*1000000+Number(part.padEnd(6,'0'));
+}
+function project(){
+ const micro=donation(),hasInput=$('amount').value.length>0;
+ const ok=micro>0&&micro<=Math.round(balance()*1e6);
+ $('donate').querySelector('button').disabled=demo()||!ok;
+ $('projection').textContent=!hasInput?'Available: '+fmt(balance())+' LUNA':!micro?'Enter a positive amount with up to 6 decimal places.':!ok?'Insufficient demo balance.':'Pool after donation: '+fmt(staked()+micro/1e6)+' LUNA';
+}
+$('amount').oninput=project;
+$('donate').onsubmit=e=>{
+ e.preventDefault();const micro=donation();
+ if(demo()||!micro||micro>Math.round(balance()*1e6))return;
+ data.micro+=micro;$('amount').value='';notify(fmt(micro/1e6)+' LUNA added to the demo stake.');save();
+};
+tick();setInterval(tick,1000);document.addEventListener('visibilitychange',tick);
+</script></html>
